@@ -36,7 +36,7 @@ from app.douban import (
 from app.cover_sync import is_custom_cover
 from app.media_meta import (
     book_pages, book_stats_text_full, manual_movie_duration, movie_duration,
-    movie_stats_text, parse_duration, set_book_pages, set_movie_duration,
+    movie_stats_text, parse_duration, release_text, set_book_pages, set_movie_duration,
 )
 from app.ui.connectivity import service as connectivity_service
 from app.ui.record_card import _cover_pixmap
@@ -926,7 +926,9 @@ class ItemDetailDialog(MessageBoxBase):
         year = self.data.get('year') or ''
         if year:
             lines.append(f'年份：{year}')
-        release = self.data.get('release_date') or ''
+        release = release_text(self.data.get('release_date') or '',
+                              self.data.get('year') or '',
+                              self.data.get('intro') or '')
         if release:
             lines.append(f"{'上映' if media_type == 'movie' else '出版'}：{release}")
         if media_type == 'book':

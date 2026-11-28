@@ -542,3 +542,47 @@ def format_book_stats_full(pages: Optional[int], word_count: int = 0) -> str:
 
 def book_stats_text_full(subject_id, word_count: int = 0) -> str:
     return format_book_stats_full(book_pages(subject_id), word_count)
+
+
+def parse_release(intro: str) -> str:
+    """从豆瓣简介里解析首映/出版日期，返回 'YYYY-MM-DD'、'YYYY-MM' 或 'YYYY'。"""
+    match = re.search(
+        r'(?<!\d)((?:19|20)\d{2})(?:[-./年](\d{1,2})(?:[-./月](\d{1,2}))?)?', intro or '')
+    if not match:
+        return ''
+    year, month, day = match.group(1), match.group(2), match.group(3)
+    if month and day:
+        return f'{year}-{int(month):02d}-{int(day):02d}'
+    if month:
+        return f'{year}-{int(month):02d}'
+    return year
+
+
+def release_text(release_date: str = '', year: str = '', intro: str = '') -> str:
+    """首映日期：优先条目自带字段，其次年份，最后从简介里解析。"""
+    for value in (release_date, year):
+        text = str(value or '').strip()
+        if text:
+            return dot_date(text)
+    return dot_date(parse_release(intro))
+
+
+def movie_item_stats(intro: str = '', subject_id='', duration_minutes: int = 0,
+                     release_date: str = '', year: str = '') -> str:
+    """豆列/计划里的影视行：时长 + 首映日期。"""
+    minutes = int(duration_minutes or 0)
+    duration = format_duration(minutes) if minutes else movie_stats_text(intro, subject_id)
+    release = release_text(release_date, year, intro)
+    return f'{duration} · 首映 {release}' if release else duration
+
+
+def book_item_stats(subject_id='', word_count: int = 0, pages: int = 0) -> str:
+    """豆列/计划里的书籍行：页数 + 字数，字数未知时省略不显示。"""
+    page_count = int(pages or 0) or book_pages(subject_id)
+    parts = []
+    if page_count:
+        parts.append(f'{page_count:,} 页')
+    words = format_word_count(int(word_count or 0))
+    if words:
+        parts.append(words)
+    return ' · '.join(parts) if parts else '页数未知'

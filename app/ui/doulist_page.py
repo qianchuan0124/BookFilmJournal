@@ -15,7 +15,7 @@ from qfluentwidgets import (
 
 from app.config import MEDIA_LABELS, MEDIA_NOUNS, READ_LABELS, ROOT
 from app.db import Database
-from app.media_meta import book_stats_text_full, movie_stats_text
+from app.media_meta import book_item_stats, movie_item_stats
 from app.ui.dialogs import (
     MediaMetaDialog, SyncDialog, open_item_detail, open_record_detail,
 )
@@ -198,11 +198,14 @@ class DoulistDetailRow(QFrame):
         subtitle.setTextColor('#5f6b7a', '#8d95a5')
         info.addWidget(subtitle)
         if item['media_type'] == 'book':
-            stats = book_stats_text_full(item['subject_id'],
-                                         word_counts.get(str(item['subject_id']), 0))
+            words = max(int(item['word_count'] or 0),
+                        word_counts.get(str(item['subject_id']), 0))
+            stats = book_item_stats(item['subject_id'], words, int(item['pages'] or 0))
         elif item['media_type'] == 'movie':
             intro = item['intro'] or movie_intros.get(str(item['subject_id']), '')
-            stats = movie_stats_text(intro, item['subject_id'])
+            stats = movie_item_stats(intro, item['subject_id'],
+                                     int(item['duration_minutes'] or 0),
+                                     item['release_date'] or '', item['year'] or '')
         else:
             stats = ''
         if stats:

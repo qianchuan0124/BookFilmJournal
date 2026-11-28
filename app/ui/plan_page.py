@@ -18,7 +18,9 @@ from qfluentwidgets import (
 
 from app.config import MEDIA_NOUNS, PLANS_DIR, READ_LABELS
 from app.db import Database
-from app.media_meta import book_stats_text_full, movie_stats_text
+from app.media_meta import (
+    book_item_stats, book_stats_text_full, movie_item_stats, movie_stats_text,
+)
 from app.profile import effective_name
 from app.ui.dialogs import open_item_detail, open_record_detail
 from app.ui.read_stamp import ReadStamp
@@ -991,12 +993,13 @@ class PlanPage(QWidget):
             for position, item in enumerate(items, 1):
                 stats = ''
                 if item['media_type'] == 'book':
-                    stats = book_stats_text_full(
+                    stats = book_item_stats(
                         item['subject_id'], word_counts.get(str(item['subject_id']), 0)
                     )
                 elif item['media_type'] == 'movie':
-                    stats = movie_stats_text(
-                        movie_intros.get(str(item['subject_id']), ''), item['subject_id']
+                    stats = movie_item_stats(
+                        movie_intros.get(str(item['subject_id']), ''), item['subject_id'],
+                        0, item['release_date'] or '',
                     )
                 else:
                     stats = ''
