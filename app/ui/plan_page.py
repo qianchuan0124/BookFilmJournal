@@ -558,7 +558,7 @@ class AddDoulistDialog(MessageBoxBase):
         self._widgets: dict[int, PlanCandidateRow] = {}
         self._items_by_id: dict[int, object] = {}
         self._keyword = ''
-        self.word_counts = db.word_count_map('book')
+        self.word_counts = db.word_count_map('book', include_items=True)
         self.movie_intros = db.intro_map('movie')
         self.existing = db.plan_subject_ids(media_type, folder_id)
         self.other_folders = db.plan_subject_folders(media_type)
@@ -986,7 +986,7 @@ class PlanPage(QWidget):
             empty.setStyleSheet('color:#8d95a5; padding:60px 0;')
             self.detail_layout.addWidget(empty)
         else:
-            word_counts = self.db.word_count_map('book')
+            word_counts = self.db.word_count_map('book', include_items=True)
             movie_intros = self.db.intro_map('movie')
             existing = {(r['media_type'], str(r['subject_id']))
                         for r in self.db.list_all_records()}

@@ -109,7 +109,7 @@ def _stars(rating: int) -> str:
 def export_plan_png(db: Database, folder, media_type: str, output_path: Path,
                     name: str = '') -> dict:
     items = db.list_plan_items(media_type, int(folder['id']))
-    word_counts = db.word_count_map('book')
+    word_counts = db.word_count_map('book', include_items=True)
     movie_intros = db.intro_map('movie')
     noun = MEDIA_NOUNS.get(media_type, '条')
     done_text, todo_text = READ_LABELS.get(media_type, ('已读', '未读'))

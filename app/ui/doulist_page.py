@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal, QUrl
@@ -17,7 +19,8 @@ from app.config import MEDIA_LABELS, MEDIA_NOUNS, READ_LABELS, ROOT
 from app.db import Database
 from app.media_meta import book_item_stats, movie_item_stats
 from app.ui.dialogs import (
-    MediaMetaDialog, SyncDialog, open_item_detail, open_record_detail,
+    MediaMetaDialog, PlanFolderPickerDialog, SyncDialog, open_item_detail,
+    open_record_detail,
 )
 from app.ui.read_stamp import ReadStamp
 from app.ui.record_card import _apply_tone, _cover_pixmap, _elide_to_lines, _text_label
@@ -164,12 +167,15 @@ class DoulistDetailRow(QFrame):
     move_requested = Signal(int, int)
     edit_requested = Signal(int)
     open_requested = Signal(object)
+    plan_requested = Signal(object)
 
-    def __init__(self, item, word_counts=None, movie_intros=None, parent=None):
+    def __init__(self, item, word_counts=None, movie_intros=None, parent=None,
+                 record_intros=None):
         super().__init__(parent)
         self.item = item
         word_counts = word_counts or {}
         movie_intros = movie_intros or {}
+        record_intros = record_intros or {}
         self.setObjectName('doulistDetailRow')
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setCursor(Qt.PointingHandCursor)
@@ -194,7 +200,10 @@ class DoulistDetailRow(QFrame):
         title.setToolTip(item['title'] or '')
         info.addWidget(title)
         subtitle = CaptionLabel('', self)
-        subtitle.setText(metrics.elidedText(item['intro'] or '暂无简介', Qt.ElideRight, 760))
+        intro_text = (item['intro'] or ''
+                      or record_intros.get(str(item['subject_id']), '')
+                      or '暂无简介')
+        subtitle.setText(metrics.elidedText(intro_text, Qt.ElideRight, 760))
         subtitle.setTextColor('#5f6b7a', '#8d95a5')
         info.addWidget(subtitle)
         if item['media_type'] == 'book':
@@ -229,6 +238,15 @@ class DoulistDetailRow(QFrame):
         edit_button.setToolTip('修改时长 / 页数 / 字数')
         edit_button.clicked.connect(lambda: self.edit_requested.emit(int(item['id'])))
         footer.addWidget(edit_button)
+        if not item['is_read']:
+            # 已在别的计划里也能继续加到其他计划；具体哪些计划可选由弹窗判断。
+            plan_button = TransparentToolButton(FluentIcon.CALENDAR, self)
+            plan_button.setIconSize(QSize(12, 12))
+            plan_button.setFixedSize(20, 20)
+            plan_button.setToolTip('添加到计划')
+            plan_button.clicked.connect(
+                lambda: self.plan_requested.emit(self.item))
+            footer.addWidget(plan_button)
         up_button = TransparentToolButton(FluentIcon.UP, self)
         up_button.setIconSize(QSize(12, 12))
         up_button.setFixedSize(20, 20)
@@ -516,15 +534,22 @@ class DoulistPage(QWidget):
             empty.setStyleSheet('color:#8d95a5; padding:60px 0;')
             self.detail_layout.addWidget(empty)
         else:
-            word_counts = self.db.word_count_map('book')
+            word_counts = self.db.word_count_map('book', include_items=True)
             movie_intros = self.db.intro_map('movie')
+            movie_record_intros = movie_intros
+            book_record_intros = self.db.intro_map('book')
             existing = {(r['media_type'], str(r['subject_id']))
                         for r in self.db.list_all_records()}
             for item in items:
-                row = DoulistDetailRow(item, word_counts, movie_intros, self.detail_container)
+                record_intros = (movie_record_intros if item['media_type'] == 'movie'
+                                 else book_record_intros)
+                row = DoulistDetailRow(
+                    item, word_counts, movie_intros, self.detail_container,
+                    record_intros=record_intros)
                 row.move_requested.connect(self.move_doulist_item)
                 row.edit_requested.connect(self.edit_item_meta)
                 row.open_requested.connect(self.open_item)
+                row.plan_requested.connect(self.add_item_to_plan)
                 if (item['media_type'], str(item['subject_id'])) in existing:
                     row.setToolTip('点击查看记录详情')
                 else:
@@ -559,6 +584,43 @@ class DoulistPage(QWidget):
         )
         if dialog.exec() and self._current_doulist:
             self.show_detail(int(self._current_doulist['id']), keep_scroll=True)
+
+    def add_item_to_plan(self, item) -> None:
+        """豆列里未看/未读的条目：直接放进计划文件夹。"""
+        media_type = item['media_type']
+        folders = self.db.list_plan_folders(media_type)
+        if folders:
+            dialog = PlanFolderPickerDialog(self.db, media_type,
+                                            item['title'] or '',
+                                            str(item['subject_id']), self.window())
+            if not dialog.exec():
+                return
+            folder_id = dialog.folder_id()
+        else:
+            folder_id = self.db.add_plan_folder(media_type, '默认计划') or 0
+        if not folder_id:
+            return
+        if str(item['subject_id']) in self.db.plan_subject_ids(media_type, folder_id):
+            InfoBar.info('已在计划中', f"「{item['title']}」已经在这个计划里了。",
+                         parent=self, position=InfoBarPosition.TOP, duration=4000)
+            return
+        folder_title = next((row['title'] for row in folders
+                             if int(row['id']) == int(folder_id)), '计划')
+        self.db.add_plan_item({
+            'media_type': media_type,
+            'subject_id': item['subject_id'],
+            'title': item['title'],
+            'url': item['url'],
+            'cover_url': item['cover_url'],
+            'cover_path': item['cover_path'],
+            'source': 'doulist',
+            'source_id': item['id'],
+        }, folder_id=folder_id)
+        InfoBar.success('已添加到计划', f"「{item['title']}」已添加到「{folder_title}」。",
+                        parent=self, position=InfoBarPosition.TOP, duration=4000)
+        if self._current_doulist:
+            self.show_detail(int(self._current_doulist['id']), keep_scroll=True)
+        self.record_changed.emit(media_type)
 
     def move_doulist(self, doulist_id: int, offset: int) -> None:
         if not self.db.move_doulist(

@@ -10,6 +10,7 @@ from functools import lru_cache
 from typing import Callable, Optional
 
 from app.config import BOOK_META_CACHE, MOVIE_META_CACHE
+from app.db import is_newer_or_unknown
 from app.words import format_word_count
 
 GENRES = {
@@ -89,6 +90,16 @@ def parse_genres(intro: str) -> list[str]:
     return found
 
 
+def parse_release_date(text: str) -> str:
+    """从简介里解析上映/首映日期（YYYY-MM-DD）。"""
+    match = re.search(r'(?:上映日期|首映日期|首映)[:：]?\s*(\d{4})-(\d{1,2})-(\d{1,2})',
+                      text or '')
+    if not match:
+        return ''
+    year, month, day = match.groups()
+    return f'{year}-{int(month):02d}-{int(day):02d}'
+
+
 def parse_pages(values) -> Optional[int]:
     for value in values or []:
         match = re.search(r'\d+', str(value))
@@ -134,15 +145,20 @@ def manual_book_pages(subject_id) -> Optional[int]:
     return None
 
 
-def set_book_pages(subject_id, pages: Optional[int], db=None) -> None:
+def set_book_pages(subject_id, pages: Optional[int], db=None, manual: bool = True) -> None:
     cache = _read_json(BOOK_META_CACHE)
     entry = cache.setdefault(str(subject_id), {})
+    stamp = _now_iso()
     entry['pages'] = [str(int(pages))] if pages else []
-    entry['pages_manual'] = True
+    entry['updated_at'] = stamp
+    if manual:
+        entry['pages_manual'] = True
+    else:
+        entry.pop('pages_manual', None)
     _write_json(BOOK_META_CACHE, cache)
     load_book_meta.cache_clear()
     if db is not None:
-        db.set_book_pages(str(subject_id), pages, manual=True)
+        db.set_book_pages(str(subject_id), pages, manual=manual, updated_at=stamp)
 
 
 def _cached_page_entries() -> list[dict]:
@@ -169,6 +185,8 @@ def sync_book_pages(db, import_local: bool = False) -> None:
     changed = False
     for entry in db.book_page_entries():
         item = cache.setdefault(entry['subject_id'], {})
+        if not is_newer_or_unknown(entry.get('updated_at'), item.get('updated_at')):
+            continue
         values = [str(entry['pages'])] if entry['pages'] else []
         if item.get('pages') != values:
             item['pages'] = values
@@ -199,18 +217,25 @@ def manual_movie_duration(subject_id) -> Optional[int]:
     return value if value > 0 else None
 
 
-def set_movie_duration(subject_id, minutes: Optional[int], db=None) -> None:
+def set_movie_duration(subject_id, minutes: Optional[int], db=None,
+                       manual: bool = True) -> None:
     cache = _read_json(MOVIE_META_CACHE)
     entry = cache.setdefault(str(subject_id), {})
     value = int(minutes or 0)
-    entry['duration_manual'] = value
+    stamp = _now_iso()
+    entry['updated_at'] = stamp
+    if manual:
+        entry['duration_manual'] = value
+    else:
+        entry.pop('duration_manual', None)
     if value:
         # 同时记一份 durations，让「是否已补全」判定为完整，避免再向豆瓣请求。
         entry['durations'] = [f'{value}分钟']
     _write_json(MOVIE_META_CACHE, cache)
     load_movie_meta.cache_clear()
     if db is not None:
-        db.set_movie_duration(str(subject_id), int(minutes or 0), manual=True)
+        db.set_movie_duration(str(subject_id), int(minutes or 0), manual=manual,
+                              updated_at=stamp)
 
 
 def sync_movie_durations(db) -> None:
@@ -223,6 +248,8 @@ def sync_movie_durations(db) -> None:
         if not minutes:
             continue
         item = cache.setdefault(subject_id, {})
+        if not is_newer_or_unknown(entry.get('updated_at'), item.get('updated_at')):
+            continue
         if entry['duration_manual']:
             if item.get('duration_manual') != minutes:
                 item['duration_manual'] = minutes
@@ -252,7 +279,8 @@ def cached_movie_duration_entries() -> list[dict]:
             continue
         entries.append({'subject_id': str(subject_id),
                         'duration_minutes': int(minutes),
-                        'duration_manual': bool(manual)})
+                        'duration_manual': bool(manual),
+                        'updated_at': entry.get('updated_at') or ''})
     return entries
 
 
@@ -261,7 +289,8 @@ def persist_movie_durations(db) -> int:
     saved = 0
     for entry in cached_movie_duration_entries():
         db.set_movie_duration(entry['subject_id'], entry['duration_minutes'],
-                              manual=entry['duration_manual'])
+                              manual=entry['duration_manual'],
+                              updated_at=entry.get('updated_at') or '')
         saved += 1
     return saved
 
@@ -298,6 +327,11 @@ def _read_json(path) -> dict:
         return json.loads(path.read_text(encoding='utf-8'))
     except (OSError, json.JSONDecodeError):
         return {}
+
+
+def _now_iso() -> str:
+    from datetime import datetime
+    return datetime.now().astimezone().isoformat(timespec='seconds')
 
 
 def _write_json(path, data: dict) -> None:
@@ -427,6 +461,7 @@ def ensure_subject_meta(media_type: str, subjects,
         fetched += 1
         current_delay = max(base_delay, current_delay * 0.95)
         previous = cache.get(subject_id) or {}
+        fetched_at = _now_iso()
         if media_type == 'book':
             entry = {
                 'intro': data.get('intro') or '',
@@ -438,11 +473,13 @@ def ensure_subject_meta(media_type: str, subjects,
             if previous.get('pages_manual'):
                 entry['pages'] = previous.get('pages') or []
                 entry['pages_manual'] = True
+            entry['updated_at'] = fetched_at
             cache[subject_id] = entry
             if db is not None:
                 # 页数固化进数据库，随快照同步到其他设备，无需再次补全。
                 db.set_book_pages(subject_id, parse_pages(entry['pages']),
-                                  manual=bool(entry.get('pages_manual')))
+                                  manual=bool(entry.get('pages_manual')),
+                                  updated_at=fetched_at)
         else:
             entry = {
                 'intro': data.get('intro') or '',
@@ -452,11 +489,13 @@ def ensure_subject_meta(media_type: str, subjects,
             }
             if previous.get('duration_manual'):
                 entry['duration_manual'] = previous['duration_manual']
+            entry['updated_at'] = fetched_at
             cache[subject_id] = entry
             if db is not None:
                 minutes = parse_duration(' '.join(entry.get('durations') or []))
                 if minutes:
-                    db.set_movie_duration(subject_id, minutes, manual=False)
+                    db.set_movie_duration(subject_id, minutes, manual=False,
+                                          updated_at=fetched_at)
         if fetched % 10 == 0:
             _write_json(cache_path, cache)
         if fetched % batch_size == 0:

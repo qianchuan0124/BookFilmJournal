@@ -15,8 +15,8 @@ from qfluentwidgets import (
 from app.config import MEDIA_LABELS, MEDIA_NOUNS
 from app.db import Database
 from app.ui.dialogs import (
-    AddRecordDialog, CoverChangeDialog, EditRecordDialog, RecordDetailDialog, SyncDialog,
-    WordCountDialog,
+    AddRecordDialog, CoverChangeDialog, EditRecordDialog, PlanFolderPickerDialog,
+    RecordDetailDialog, SyncDialog, WordCountDialog,
 )
 from app.ui.record_card import RecordCard
 from app.ui.scroll_area import SmoothScrollArea
@@ -185,6 +185,7 @@ class RecordsPage(QWidget):
     def _make_card(self, row, parent) -> RecordCard:
         card = RecordCard(row, parent, self.search_text)
         card.edit_requested.connect(self.edit_record)
+        card.plan_requested.connect(self.add_to_plan)
         card.detail_requested.connect(self.open_record_detail)
         card.link_requested.connect(self.open_record_link)
         card.delete_requested.connect(self.delete_record)
@@ -645,6 +646,44 @@ class RecordsPage(QWidget):
         if dialog.exec():
             self.update_record(record_id)
             self.record_changed.emit(self.media_type)
+
+    def add_to_plan(self, record_id: int) -> None:
+        """想读/想看条目的快捷入口：直接放进计划文件夹。"""
+        row = self.db.get_record(record_id)
+        if row is None:
+            return
+        media_type = row['media_type']
+        folders = self.db.list_plan_folders(media_type)
+        if folders:
+            dialog = PlanFolderPickerDialog(self.db, media_type,
+                                            row['title'] or '',
+                                            str(row['subject_id']), self.window())
+            if not dialog.exec():
+                return
+            folder_id = dialog.folder_id()
+        else:
+            folder_id = self.db.add_plan_folder(media_type, '默认计划') or 0
+        if not folder_id:
+            return
+        if str(row['subject_id']) in self.db.plan_subject_ids(media_type, folder_id):
+            InfoBar.info('已在计划中', f"「{row['title']}」已经在这个计划里了。",
+                         parent=self, position=InfoBarPosition.TOP, duration=4000)
+            return
+        folder_title = next((f['title'] for f in self.db.list_plan_folders(media_type)
+                             if int(f['id']) == int(folder_id)), '计划')
+        self.db.add_plan_item({
+            'media_type': media_type,
+            'subject_id': row['subject_id'],
+            'title': row['title'],
+            'url': row['url'],
+            'cover_url': row['cover_url'],
+            'cover_path': row['cover_path'],
+            'source': 'wish',
+            'source_id': record_id,
+        }, folder_id=folder_id)
+        InfoBar.success('已添加到计划', f"「{row['title']}」已添加到「{folder_title}」。",
+                        parent=self, position=InfoBarPosition.TOP, duration=4000)
+        self.record_changed.emit(media_type)
 
     def delete_record(self, record_id: int) -> None:
         row = self.db.get_record(record_id)

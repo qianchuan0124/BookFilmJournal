@@ -7,6 +7,34 @@ from app.config import DB_PATH, ensure_dirs
 from app.cover_sync import cover_is_valid, is_custom_cover
 
 
+def parse_time_text(value) -> Optional[datetime]:
+    """把 ISO / 空格分隔 / 秒数等时间写法解析成 datetime，失败返回 None。"""
+    text = str(value or '').strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        pass
+    for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S'):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def is_newer_or_unknown(incoming, current) -> bool:
+    """新时间比旧时间新（或无法比较）时返回 True，用于「按最新时间保存」。"""
+    new_time = parse_time_text(incoming)
+    old_time = parse_time_text(current)
+    if new_time is None or old_time is None:
+        return True
+    try:
+        return new_time >= old_time
+    except TypeError:
+        return True
+
 def _now() -> str:
     return datetime.now().astimezone().isoformat(timespec='seconds')
 
@@ -342,11 +370,13 @@ class Database:
         skipped = 0
         ignored = self.ignored_subjects()
         purged = self.purged_subjects()
+        touched: set[tuple[str, str]] = set()
         with self._connect() as conn:
             for record in records:
                 media_type = record['media_type']
                 subject_id = str(record['subject_id'])
                 status = record.get('status') or 'done'
+                touched.add((media_type, subject_id))
                 if (media_type, subject_id) in ignored:
                     skipped += 1
                     continue
@@ -437,6 +467,7 @@ class Database:
                         status, now, now, now,
                     ))
                     inserted += 1
+        self.refresh_item_fields_many(touched)
         return {'inserted': inserted, 'updated': updated, 'skipped': skipped}
 
     def delete_records_not_in(self, media_type: str, status: str,
@@ -489,7 +520,9 @@ class Database:
                 (record['media_type'], str(record['subject_id']),
                  record.get('status') or 'done'),
             )
-            return int(cursor.lastrowid or 0)
+            record_id = int(cursor.lastrowid or 0)
+        self.refresh_item_fields(record['media_type'], str(record['subject_id']))
+        return record_id
 
     def import_records(self, records: Iterable[dict]) -> dict:
         now = _now()
@@ -498,6 +531,7 @@ class Database:
         skipped = 0
         ignored = self.ignored_subjects()
         purged = self.purged_subjects()
+        touched: set[tuple[str, str]] = set()
         with self._connect() as conn:
             for record in records:
                 media_type = record['media_type']
@@ -557,6 +591,7 @@ class Database:
                         media_type, subject_id, *values, status, now, now, now,
                     ))
                     inserted += 1
+        self.refresh_item_fields_many(touched)
         return {'inserted': inserted, 'updated': updated, 'skipped': skipped}
 
     def import_deleted_records(self, records: Iterable[dict]) -> dict:
@@ -564,11 +599,13 @@ class Database:
         inserted = 0
         updated = 0
         skipped = 0
+        touched: set[tuple[str, str]] = set()
         with self._connect() as conn:
             for record in records:
                 media_type = record['media_type']
                 subject_id = str(record['subject_id'])
                 status = record.get('status') or 'done'
+                touched.add((media_type, subject_id))
                 existing = conn.execute(
                     'SELECT id, deleted_at, rating_overridden, comment_overridden FROM records'
                     ' WHERE media_type=? AND subject_id=? AND status=?',
@@ -622,6 +659,7 @@ class Database:
                         now, now, now,
                     ))
                     inserted += 1
+        self.refresh_item_fields_many(touched)
         return {'inserted': inserted, 'updated': updated, 'skipped': skipped}
 
     def records_with_cover_url(self) -> list[sqlite3.Row]:
@@ -641,11 +679,46 @@ class Database:
                     ' THEN ? ELSE cover_url END, updated_at=? WHERE id=?',
                     (cover_path, cover_url, _now(), record_id),
                 )
-                return
-            conn.execute(
-                'UPDATE records SET cover_path=?, updated_at=? WHERE id=?',
-                (cover_path, _now(), record_id),
-            )
+            else:
+                conn.execute(
+                    'UPDATE records SET cover_path=?, updated_at=? WHERE id=?',
+                    (cover_path, _now(), record_id),
+                )
+            # 豆列/计划里还没有自己封面的同条目，跟着记录一起换封面。
+            row = conn.execute(
+                'SELECT media_type, subject_id FROM records WHERE id=?', (record_id,)
+            ).fetchone()
+            if row is not None and cover_path:
+                for table in ('doulist_items', 'plan_items'):
+                    conn.execute(
+                        f"UPDATE {table} SET cover_path=?"
+                        ' WHERE media_type=? AND subject_id=? AND cover_path=\'\'',
+                        (cover_path, row['media_type'], str(row['subject_id'])),
+                    )
+                    if cover_url:
+                        conn.execute(
+                            f"UPDATE {table} SET cover_url=?"
+                            ' WHERE media_type=? AND subject_id=? AND cover_url=\'\'',
+                            (cover_url, row['media_type'], str(row['subject_id'])),
+                        )
+
+    def subject_release_date(self, media_type: str, subject_id: str) -> str:
+        """条目在豆列/计划里记录的首映（出版）日期，没有就返回空串。"""
+        sid = str(subject_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT MAX(release_date) AS value FROM doulist_items"
+                " WHERE media_type=? AND subject_id=? AND release_date<>''",
+                (media_type, sid),
+            ).fetchone()
+            if row and (row['value'] or ''):
+                return str(row['value'])
+            row = conn.execute(
+                "SELECT MAX(release_date) AS value FROM plan_items"
+                " WHERE media_type=? AND subject_id=? AND release_date<>''",
+                (media_type, sid),
+            ).fetchone()
+        return str(row['value']) if row and (row['value'] or '') else ''
 
     def doulist_items_with_cover_url(self) -> list[sqlite3.Row]:
         with self._connect() as conn:
@@ -771,9 +844,14 @@ class Database:
 
     def set_word_count(self, record_id: int, word_count: int, book_file: str = '') -> None:
         with self._connect() as conn:
+            row = conn.execute(
+                'SELECT media_type, subject_id FROM records WHERE id=?', (record_id,)
+            ).fetchone()
             conn.execute('''
                 UPDATE records SET word_count=?, book_file=?, updated_at=? WHERE id=?
             ''', (int(word_count or 0), book_file, _now(), record_id))
+        if row:
+            self.refresh_item_fields(row['media_type'], row['subject_id'])
 
     def update_record_fields(self, record_id: int, rating: Optional[int] = None,
                              comment: Optional[str] = None,
@@ -795,6 +873,11 @@ class Database:
         params.append(record_id)
         with self._connect() as conn:
             conn.execute(f"UPDATE records SET {', '.join(updates)} WHERE id=?", params)
+            row = conn.execute(
+                'SELECT media_type, subject_id FROM records WHERE id=?', (record_id,)
+            ).fetchone()
+        if row:
+            self.refresh_item_fields(row['media_type'], row['subject_id'])
 
     def list_records(self, media_type: str, month: Optional[str] = None,
                      status: str = 'done', start_date: str = '',
@@ -911,15 +994,21 @@ class Database:
                 return False
             conn.execute('UPDATE records SET status=?, updated_at=? WHERE id=?',
                          (status, _now(), record_id))
-            return True
+        self.refresh_item_fields(row['media_type'], row['subject_id'])
+        return True
 
     def soft_delete_record(self, record_id: int) -> None:
         now = _now()
         with self._connect() as conn:
+            row = conn.execute(
+                'SELECT media_type, subject_id FROM records WHERE id=?', (record_id,)
+            ).fetchone()
             conn.execute(
                 "UPDATE records SET deleted_at=?, deleted_by='user', updated_at=? WHERE id=?",
                 (now, now, record_id),
             )
+        if row:
+            self.refresh_item_fields(row['media_type'], row['subject_id'])
 
     def ignored_subjects(self, media_type: Optional[str] = None) -> set[tuple[str, str]]:
         query = 'SELECT media_type, subject_id FROM ignored_subjects'
@@ -1015,10 +1104,15 @@ class Database:
 
     def restore_record(self, record_id: int) -> None:
         with self._connect() as conn:
+            row = conn.execute(
+                'SELECT media_type, subject_id FROM records WHERE id=?', (record_id,)
+            ).fetchone()
             conn.execute(
                 "UPDATE records SET deleted_at='', deleted_by='', updated_at=? WHERE id=?",
                 (_now(), record_id),
             )
+        if row:
+            self.refresh_item_fields(row['media_type'], row['subject_id'])
 
     def hard_delete_record(self, record_id: int) -> None:
         now = _now()
@@ -1035,6 +1129,8 @@ class Database:
                 ''', (row['media_type'], row['subject_id'], row['status'],
                       row['title'], now))
             conn.execute('DELETE FROM records WHERE id=?', (record_id,))
+        if row is not None:
+            self.refresh_item_fields(row['media_type'], row['subject_id'])
 
     def purged_subjects(self) -> set[tuple[str, str, str]]:
         with self._connect() as conn:
@@ -1205,7 +1301,14 @@ class Database:
             ''', (media_type,)).fetchall()
         return {str(row['subject_id']): row['intro'] or '' for row in rows}
 
-    def word_count_map(self, media_type: str = 'book') -> dict[str, int]:
+    def word_count_map(self, media_type: str = 'book',
+                       include_items: bool = False) -> dict[str, int]:
+        """subject_id → 字数。include_items=True 时把豆列条目自带的字数也算上。
+
+        iOS 只在「已读」记录的 book_words 里写字数，豆列/计划里独有的书字数
+        只存在 doulist_items.word_count；展示与导出用 include_items=True，
+        统计本机书籍文件时仍用默认值，避免把外来字数算进本地统计。
+        """
         with self._connect() as conn:
             rows = conn.execute('''
                 SELECT subject_id, MAX(word_count) AS word_count
@@ -1218,6 +1321,14 @@ class Database:
                     subject_id = str(row['subject_id'])
                     result[subject_id] = max(result.get(subject_id, 0),
                                              int(row['word_count'] or 0))
+                if include_items:
+                    for row in conn.execute(
+                            "SELECT subject_id, MAX(word_count) AS word_count"
+                            " FROM doulist_items WHERE media_type='book' AND word_count>0"
+                            " GROUP BY subject_id"):
+                        subject_id = str(row['subject_id'])
+                        result[subject_id] = max(result.get(subject_id, 0),
+                                                 int(row['word_count'] or 0))
         return result
 
     def set_book_word(self, subject_id: str, word_count: int, book_file: str = '') -> None:
@@ -1260,30 +1371,121 @@ class Database:
                 WHERE media_type='book' AND subject_id=? AND deleted_at=''
             ''', (int(word_count or 0), now, str(subject_id)))
         self.set_book_word(subject_id, word_count, book_file)
+        self.refresh_item_fields('book', subject_id)
 
     def book_page_entries(self) -> list[dict]:
         """已固化的书籍页数，随数据库快照一起同步。"""
         with self._connect() as conn:
             rows = conn.execute('''
-                SELECT subject_id, pages, pages_manual FROM book_meta
+                SELECT subject_id, pages, pages_manual, updated_at FROM book_meta
                 WHERE pages>0 OR pages_manual=1
                 ORDER BY subject_id
             ''').fetchall()
         return [{'subject_id': str(row['subject_id']),
                  'pages': int(row['pages'] or 0),
-                 'pages_manual': bool(row['pages_manual'])} for row in rows]
+                 'pages_manual': bool(row['pages_manual']),
+                 'updated_at': row['updated_at'] or ''} for row in rows]
 
     def set_book_pages(self, subject_id: str, pages: Optional[int],
-                       manual: bool = False) -> None:
+                       manual: bool = False, updated_at: str = '') -> None:
+        pages = max(0, int(pages or 0))
+        stamp = updated_at or _now()
         with self._connect() as conn:
-            conn.execute('''
-                INSERT INTO book_meta(subject_id, pages, pages_manual, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(subject_id) DO UPDATE SET
-                    pages=excluded.pages,
-                    pages_manual=excluded.pages_manual,
-                    updated_at=excluded.updated_at
-            ''', (str(subject_id), max(0, int(pages or 0)), 1 if manual else 0, _now()))
+            existing = conn.execute(
+                'SELECT pages, pages_manual, updated_at FROM book_meta WHERE subject_id=?',
+                (str(subject_id),),
+            ).fetchone()
+            if existing and int(existing[0]) == pages and bool(existing[1]) == bool(manual):
+                return
+            if existing and not is_newer_or_unknown(stamp, existing['updated_at']):
+                return
+            if manual:
+                conn.execute('''
+                    INSERT INTO book_meta(subject_id, pages, pages_manual, updated_at)
+                    VALUES (?, ?, 1, ?)
+                    ON CONFLICT(subject_id) DO UPDATE SET
+                        pages=excluded.pages,
+                        pages_manual=1,
+                        updated_at=excluded.updated_at
+                ''', (str(subject_id), pages, stamp))
+            else:
+                # 抓取到的页数不覆盖手动值。
+                conn.execute('''
+                    INSERT INTO book_meta(subject_id, pages, pages_manual, updated_at)
+                    VALUES (?, ?, 0, ?)
+                    ON CONFLICT(subject_id) DO UPDATE SET
+                        pages=CASE WHEN book_meta.pages_manual=1
+                            THEN book_meta.pages ELSE excluded.pages END,
+                        updated_at=excluded.updated_at
+                ''', (str(subject_id), pages, stamp))
+        self.refresh_item_fields('book', subject_id)
+
+    # ---------- 记录 → 豆列条目回写 ----------
+
+    def _refresh_items_conn(self, conn: sqlite3.Connection, media_type: str,
+                            subject_id: str) -> None:
+        """把已读记录的评分/短评/字数、元数据的页数/时长写回豆列条目。"""
+        sid = str(subject_id)
+        rec = conn.execute(
+            "SELECT rating, comment, word_count FROM records"
+            " WHERE media_type=? AND subject_id=? AND status='done' AND deleted_at=''"
+            " ORDER BY updated_at DESC, id DESC LIMIT 1",
+            (media_type, sid),
+        ).fetchone()
+        sets = ["status=CASE WHEN ?=1 THEN 'done' ELSE 'wish' END"]
+        params: list = [1 if rec else 0]
+        if rec is not None:
+            if int(rec['rating'] or 0) > 0:
+                sets.append('rating=?')
+                params.append(int(rec['rating']))
+            if (rec['comment'] or '').strip():
+                sets.append('comment=?')
+                params.append(rec['comment'])
+            if int(rec['word_count'] or 0) > 0:
+                sets.append('word_count=?')
+                params.append(int(rec['word_count']))
+        if rec is None or not int(rec['word_count'] or 0):
+            # 没有记录或记录没字数时，用本机统计的书籍字数兜底。
+            words = conn.execute(
+                'SELECT word_count FROM book_words WHERE subject_id=?', (sid,)
+            ).fetchone()
+            if words and int(words['word_count'] or 0) > 0:
+                sets.append('word_count=?')
+                params.append(int(words['word_count']))
+        if media_type == 'book':
+            row = conn.execute(
+                'SELECT pages FROM book_meta WHERE subject_id=?', (sid,)
+            ).fetchone()
+            if row and int(row['pages'] or 0) > 0:
+                sets.append('pages=?')
+                params.append(int(row['pages']))
+        else:
+            row = conn.execute(
+                'SELECT duration_minutes FROM movie_meta WHERE subject_id=?', (sid,)
+            ).fetchone()
+            if row and int(row['duration_minutes'] or 0) > 0:
+                sets.append('duration_minutes=?')
+                params.append(int(row['duration_minutes']))
+        conn.execute(
+            f"UPDATE doulist_items SET {', '.join(sets)}"
+            ' WHERE media_type=? AND subject_id=?',
+            (*params, media_type, sid),
+        )
+
+    def refresh_item_fields(self, media_type: str, subject_id: str) -> None:
+        if not subject_id:
+            return
+        with self._connect() as conn:
+            self._refresh_items_conn(conn, media_type, str(subject_id))
+
+    def refresh_item_fields_many(self, pairs: Iterable[tuple[str, str]]) -> None:
+        unique = {(str(media_type), str(subject_id)) for media_type, subject_id in pairs
+                  if subject_id}
+        if not unique:
+            return
+        with self._connect() as conn:
+            for media_type, subject_id in unique:
+                self._refresh_items_conn(conn, media_type, subject_id)
 
     def doulist_item_meta_entries(self) -> list[dict]:
         """豆列条目自带页数/时长时，可作为书籍页数、影片时长的来源。"""
@@ -1323,24 +1525,29 @@ class Database:
         """已固化的影片时长，随数据库快照一起同步（与书籍页数同一套思路）。"""
         with self._connect() as conn:
             rows = conn.execute('''
-                SELECT subject_id, duration_minutes, duration_manual FROM movie_meta
+                SELECT subject_id, duration_minutes, duration_manual, updated_at FROM movie_meta
                 WHERE duration_minutes>0 OR duration_manual=1
                 ORDER BY subject_id
             ''').fetchall()
         return [{'subject_id': str(row['subject_id']),
                  'duration_minutes': int(row['duration_minutes'] or 0),
-                 'duration_manual': bool(row['duration_manual'])} for row in rows]
+                 'duration_manual': bool(row['duration_manual']),
+                 'updated_at': row['updated_at'] or ''} for row in rows]
 
     def set_movie_duration(self, subject_id: str, minutes: Optional[int],
-                           manual: bool = False) -> None:
+                           manual: bool = False, updated_at: str = '') -> None:
         minutes = max(0, int(minutes or 0))
+        stamp = updated_at or _now()
         with self._connect() as conn:
             existing = conn.execute(
-                'SELECT duration_minutes, duration_manual FROM movie_meta WHERE subject_id=?',
+                'SELECT duration_minutes, duration_manual, updated_at FROM movie_meta'
+                ' WHERE subject_id=?',
                 (str(subject_id),),
             ).fetchone()
             # 值没变化就不写：避免每次备份/恢复都把状态指纹改掉。
             if existing and int(existing[0]) == minutes and bool(existing[1]) == bool(manual):
+                return
+            if existing and not is_newer_or_unknown(stamp, existing['updated_at']):
                 return
             if manual:
                 conn.execute('''
@@ -1350,17 +1557,18 @@ class Database:
                         duration_minutes=excluded.duration_minutes,
                         duration_manual=1,
                         updated_at=excluded.updated_at
-                ''', (str(subject_id), minutes, _now()))
-                return
-            # 抓取到的时长不覆盖手动值。
-            conn.execute('''
-                INSERT INTO movie_meta(subject_id, duration_minutes, duration_manual, updated_at)
-                VALUES (?, ?, 0, ?)
-                ON CONFLICT(subject_id) DO UPDATE SET
-                    duration_minutes=CASE WHEN movie_meta.duration_manual=1
-                        THEN movie_meta.duration_minutes ELSE excluded.duration_minutes END,
-                    updated_at=excluded.updated_at
-            ''', (str(subject_id), minutes, _now()))
+                ''', (str(subject_id), minutes, stamp))
+            else:
+                # 抓取到的时长不覆盖手动值。
+                conn.execute('''
+                    INSERT INTO movie_meta(subject_id, duration_minutes, duration_manual, updated_at)
+                    VALUES (?, ?, 0, ?)
+                    ON CONFLICT(subject_id) DO UPDATE SET
+                        duration_minutes=CASE WHEN movie_meta.duration_manual=1
+                            THEN movie_meta.duration_minutes ELSE excluded.duration_minutes END,
+                        updated_at=excluded.updated_at
+                ''', (str(subject_id), minutes, stamp))
+        self.refresh_item_fields('movie', subject_id)
 
     def doulist_book_entries(self) -> list[sqlite3.Row]:
         with self._connect() as conn:
@@ -1460,7 +1668,27 @@ class Database:
         ) for item in items])
 
     def replace_doulist_items(self, doulist_id: int, items: list[dict]) -> None:
+        """全量替换豆列条目，但保留本地已有的评分/短评/页数/字数/时长/封面等。
+
+        豆瓣豆列页只提供标题、链接和封面，直接覆盖会把从 iOS 同步来或手动填的
+        页数、字数、时长、已读状态、短评抹掉，这里按条目把本地值补回去。
+        """
         with self._connect() as conn:
+            rows = conn.execute(
+                'SELECT * FROM doulist_items WHERE doulist_id=?', (doulist_id,)
+            ).fetchall()
+            local = {(row['media_type'], str(row['subject_id'])): row for row in rows}
+            for item in items:
+                old = local.get((item.get('media_type'), str(item.get('subject_id'))))
+                if old is None:
+                    continue
+                for column in ('word_count', 'pages', 'duration_minutes', 'rating'):
+                    if not int(item.get(column) or 0) and int(old[column] or 0):
+                        item[column] = int(old[column])
+                for column in ('status', 'comment', 'cover_path', 'create_time',
+                               'year', 'release_date'):
+                    if not (item.get(column) or '') and (old[column] or ''):
+                        item[column] = old[column]
             conn.execute('DELETE FROM doulist_items WHERE doulist_id=?', (doulist_id,))
             self._insert_doulist_items(conn, doulist_id, items)
 

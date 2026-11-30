@@ -35,9 +35,10 @@ from app.douban import (
 )
 from app.cover_sync import is_custom_cover
 from app.media_meta import (
-    book_pages, book_stats_text_full, manual_movie_duration, movie_duration,
-    movie_stats_text, parse_duration, release_text, set_book_pages, set_movie_duration,
+    book_pages, manual_movie_duration, movie_duration, movie_stats_text,
+    parse_duration, release_text, set_book_pages, set_movie_duration,
 )
+from app.words import format_word_count
 from app.ui.connectivity import service as connectivity_service
 from app.ui.record_card import _cover_pixmap
 from app.ui.styles import (
@@ -560,7 +561,7 @@ class MediaMetaDialog(MessageBoxBase):
             self.word_edit = LineEdit(self)
             self.word_edit.setPlaceholderText('例如 120000')
             self.word_edit.setClearButtonEnabled(True)
-            word_count = self.db.word_count_map('book').get(self.subject_id, 0)
+            word_count = self.db.word_count_map('book', include_items=True).get(self.subject_id, 0)
             if word_count:
                 self.word_edit.setText(str(int(word_count)))
             input_style(self.word_edit)
@@ -604,6 +605,52 @@ class MediaMetaDialog(MessageBoxBase):
                 self.subject_id, self._to_int(self.duration_edit.text()) or None,
                 db=self.db)
         return True
+
+
+class PlanFolderPickerDialog(MessageBoxBase):
+    """把想读/想看条目加入哪个计划文件夹。"""
+
+    def __init__(self, db: Database, media_type: str, title: str = '',
+                 subject_id: str = '', parent=None):
+        super().__init__(parent)
+        self.db = db
+        self.media_type = media_type
+        self._folders = db.list_plan_folders(media_type)
+        self._enabled: list[bool] = []
+        self.widget.setMinimumWidth(420)
+        self.yesButton.setText('添加')
+        self.cancelButton.setText('取消')
+        self.viewLayout.addWidget(SubtitleLabel('添加到计划', self))
+        if title:
+            hint = CaptionLabel(f'把「{title}」放进选定的计划文件夹。', self)
+            hint.setWordWrap(True)
+            hint.setTextColor('#5f6b7a', '#8d95a5')
+            self.viewLayout.addWidget(hint)
+        self.viewLayout.addWidget(BodyLabel('计划文件夹', self))
+        self.combo = ComboBox(self)
+        for index, folder in enumerate(self._folders):
+            self.combo.addItem(folder['title'] or '未命名计划')
+            occupied = bool(subject_id) and str(subject_id) in db.plan_subject_ids(
+                media_type, int(folder['id']))
+            self._enabled.append(not occupied)
+            if occupied:
+                # 已经在这个计划里的条目：该选项置灰，不能选中。
+                self.combo.setItemEnabled(index, False)
+        first = next((i for i, ok in enumerate(self._enabled) if ok), -1)
+        if first >= 0:
+            self.combo.setCurrentIndex(first)
+        else:
+            self.yesButton.setEnabled(False)
+            hint = CaptionLabel('该条目已经在所有计划文件夹里了。', self)
+            hint.setTextColor('#b07c20', '#e5b45f')
+            self.viewLayout.addWidget(hint)
+        self.viewLayout.addWidget(self.combo)
+
+    def folder_id(self) -> int:
+        index = max(0, self.combo.currentIndex())
+        if index >= len(self._folders) or not self._enabled[index]:
+            return 0
+        return int(self._folders[index]['id'])
 
 
 class RecordDetailDialog(MessageBoxBase):
@@ -745,16 +792,29 @@ class RecordDetailDialog(MessageBoxBase):
 
         rating = int(record['rating'] or 0)
         date = record['effective_date'] or record['marked_date'] or '未设置'
-        stats = ''
-        if media_type == 'book':
-            stats = book_stats_text_full(record['subject_id'], int(record['word_count'] or 0))
-        else:
-            stats = movie_stats_text(record['intro'] or '', record['subject_id'])
-        for text in (
+        lines = [
             f"我的评分：{'★' * rating}{'☆' * (5 - rating)}" if rating else '我的评分：未评分',
-            f"{'日期' if is_done else '标记日期'}：{date}",
-            f"{'页数 / 字数' if media_type == 'book' else '时长'}：{stats}",
-        ):
+        ]
+        if media_type == 'movie':
+            release = release_text(
+                self.db.subject_release_date('movie', record['subject_id']),
+                '', record['intro'] or '',
+            )
+            if release:
+                # 和「观看」日期保持同一种写法：YYYY-MM-DD（只有年份时就是 YYYY）。
+                lines.append(f"首映：{release.replace('.', '-')}")
+        date_label = ('观看' if is_done else '想看') if media_type == 'movie' \
+            else ('阅读' if is_done else '想读')
+        lines.append(f'{date_label}：{date}')
+        if media_type == 'book':
+            pages_value = book_pages(record['subject_id'])
+            words_value = format_word_count(int(record['word_count'] or 0))
+            lines.append(f"页数：{pages_value:,} 页" if pages_value else '页数：未知')
+            lines.append(f'字数：{words_value}' if words_value else '字数：未知')
+        else:
+            lines.append('时长：' + movie_stats_text(record['intro'] or '',
+                                                     record['subject_id']))
+        for text in lines:
             label = BodyLabel(text, self)
             label.setWordWrap(True)
             self.info_layout.addWidget(label)

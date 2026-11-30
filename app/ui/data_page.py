@@ -5,6 +5,7 @@ from PySide6.QtGui import (
     QColor,
     QDesktopServices,
     QFont,
+    QFontMetrics,
     QPainter,
     QPainterPath,
     QPixmap,
@@ -132,6 +133,31 @@ def _missing_cover_rows(db: Database) -> list[tuple[str, object]]:
         todo.append((kind, row))
     return todo
 
+
+class _ElidedStateToolTip(StateToolTip):
+    """固定宽度的补全提示：内容过长用「…」收尾，右侧给关闭按钮留出间距。"""
+
+    MAX_WIDTH = 380
+    RIGHT_GAP = 44
+
+    def __init__(self, title: str, content: str, parent=None):
+        super().__init__(title, content, parent)
+        self.setFixedWidth(self.MAX_WIDTH)
+        self._layout_labels()
+
+    def setContent(self, content: str) -> None:  # noqa: N802 - Qt 命名
+        metrics = QFontMetrics(self.contentLabel.font())
+        text = metrics.elidedText(str(content), Qt.ElideRight,
+                                  self.MAX_WIDTH - self.RIGHT_GAP)
+        super().setContent(text)
+        self.contentLabel.setToolTip(str(content))
+        self.setFixedWidth(self.MAX_WIDTH)
+        self._layout_labels()
+
+    def _layout_labels(self) -> None:
+        self.titleLabel.move(32, 9)
+        self.contentLabel.move(12, 27)
+        self.closeButton.move(self.width() - 24, 19)
 
 def missing_metadata_counts(db: Database) -> tuple[int, int, int]:
     """统计缺失的封面张数、书籍页数与影片时长，用于同步后自动补全。"""
@@ -753,19 +779,7 @@ class DataPage(QWidget):
         covers, pages, durations = missing_metadata_counts(self.db)
         if not (covers or pages or durations):
             return
-        missing = []
-        if covers:
-            missing.append(f'{covers} 张封面')
-        if pages:
-            missing.append(f'{pages} 本书的页数')
-        if durations:
-            missing.append(f'{durations} 部影片的时长')
-        prefix = '恢复完成，检测到缺少' if restored else '检测到缺少'
-        InfoBar.info(
-            '自动补全信息',
-            f'{prefix}' + '、'.join(missing) + '，正在后台从豆瓣补全。',
-            parent=self, position=InfoBarPosition.TOP, duration=5000,
-        )
+        # 进度统一由右上角悬浮窗展示，这里不再额外弹提示条。
         self.backfill_metadata(reason='restore')
 
     def backfill_metadata(self, reason: str = 'import') -> None:
@@ -778,11 +792,9 @@ class DataPage(QWidget):
             self.sync_status.setText('正在从豆瓣补全封面与页数…')
         else:
             self.excel_status.setText('正在从豆瓣补全封面与页数…')
-        self._backfill_tip = StateToolTip('正在补全', '正在从豆瓣补全封面与页数…', self.window())
+        self._backfill_tip = _ElidedStateToolTip('正在补全', '正在从豆瓣补全封面与页数…', self.window())
         self._backfill_tip.move(self._backfill_tip.getSuitablePos())
         self._backfill_tip.show()
-        InfoBar.info('开始补全', '正在从豆瓣补全封面与页数，完成后会自动提示。',
-                     parent=self, position=InfoBarPosition.TOP, duration=4000)
         self._backfill_worker = BackfillWorker(self.db, self)
         self._backfill_worker.progress.connect(self._on_backfill_progress)
         self._backfill_worker.done.connect(self._on_backfill_done)
@@ -825,20 +837,23 @@ class DataPage(QWidget):
             parts.append(f'页数 {pages} 条')
         if durations:
             parts.append(f'时长 {durations} 条')
-        if parts:
-            InfoBar.success('信息已补全', '已从豆瓣补全' + '、'.join(parts) + '。', parent=self,
-                            position=InfoBarPosition.TOP, duration=5000)
-        elif not failed:
-            # 没有可补的内容时也要给反馈，避免看起来像卡住。
-            InfoBar.info('无需补全', '本机封面与页数都是完整的。', parent=self,
-                         position=InfoBarPosition.TOP, duration=4000)
+        done_text = '已从豆瓣补全' + '、'.join(parts) if parts else ''
         if failed:
             hint = '可稍后重试。'
             if not (self.db.get_setting('douban_cookie') or '').strip():
                 hint = '可登录豆瓣并同步一次，或稍后重试。'
-            InfoBar.warning('部分信息补全失败',
-                            f'{failed} 条信息未取到，可能触发了豆瓣风控，{hint}',
-                            parent=self, position=InfoBarPosition.TOP, duration=6000)
+            message = f'{failed} 条信息未取到，可能触发了豆瓣风控，{hint}'
+            if done_text:
+                message = f'{done_text}；{message}'
+            InfoBar.warning('补全完成（部分失败）' if done_text else '部分信息补全失败',
+                            message, parent=self, position=InfoBarPosition.TOP, duration=6000)
+        elif done_text:
+            InfoBar.success('信息已补全', done_text + '。', parent=self,
+                            position=InfoBarPosition.TOP, duration=5000)
+        else:
+            # 没有可补的内容时也要给反馈，避免看起来像卡住。
+            InfoBar.info('无需补全', '本机封面与页数都是完整的。', parent=self,
+                         position=InfoBarPosition.TOP, duration=4000)
 
     def refresh_sync(self) -> None:
         try:

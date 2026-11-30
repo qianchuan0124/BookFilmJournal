@@ -7,14 +7,14 @@ from typing import Optional
 
 from app.db import Database
 from app.media_meta import (
-    book_pages, movie_duration, parse_duration, seed_from_doulist_items,
-    set_book_pages, set_movie_duration,
+    book_pages, manual_book_pages, manual_movie_duration, movie_duration,
+    parse_duration, seed_from_doulist_items, set_book_pages, set_movie_duration,
 )
 
 RECORD_HEADERS = [
     '类型', '状态', '豆瓣ID', '标题', '链接', '评分', '豆瓣标记日期', '本地生效日期',
     '本地已调整', '评分已调整', '短评已调整', '短评', '简介', '封面URL', '封面路径',
-    '时长', '页数', '字数', '电子书文件', '来源',
+    '时长', '页数', '页数手动', '时长手动', '字数', '电子书文件', '来源',
 ]
 DOULIST_HEADERS = ['类型', '豆列ID', '标题', '链接', '条目数', '关系', '顺序', '同步时间']
 DOULIST_ITEM_HEADERS = [
@@ -68,6 +68,8 @@ def _record_row(row) -> list:
         row['comment'], row['intro'], row['cover_url'], row['cover_path'],
         (movie_duration(row['subject_id']) or '') if media_type == 'movie' else '',
         book_pages(row['subject_id']) or '' if media_type == 'book' else '',
+        ('是' if manual_book_pages(row['subject_id']) else '否') if media_type == 'book' else '',
+        ('是' if manual_movie_duration(row['subject_id']) else '否') if media_type == 'movie' else '',
         int(row['word_count'] or 0), row['book_file'], row['source'],
     ]
 
@@ -352,6 +354,9 @@ def _record_from_row(row: dict, fallback_type: str) -> Optional[dict]:
         # 时长 / 页数不属于 records 列，导入后写入本机元数据缓存。
         '_duration': _duration_minutes(row.get('时长')),
         '_pages': _int(row.get('页数')),
+        # 老文件没有这两个列：按「手动」处理，保持原有导入行为。
+        '_pages_manual': _bool(row.get('页数手动')) if '页数手动' in row else True,
+        '_duration_manual': _bool(row.get('时长手动')) if '时长手动' in row else True,
     }
 
 
@@ -403,9 +408,11 @@ def _apply_metadata(records: list[dict], db: Database) -> None:
             continue
         seen.add(key)
         if record['media_type'] == 'movie' and record.get('_duration'):
-            set_movie_duration(record['subject_id'], record['_duration'], db=db)
+            set_movie_duration(record['subject_id'], record['_duration'], db=db,
+                               manual=bool(record.get('_duration_manual', True)))
         elif record['media_type'] == 'book' and record.get('_pages'):
-            set_book_pages(record['subject_id'], record['_pages'], db=db)
+            set_book_pages(record['subject_id'], record['_pages'], db=db,
+                           manual=bool(record.get('_pages_manual', True)))
 
 
 def import_excel(db: Database, path: str) -> dict:
