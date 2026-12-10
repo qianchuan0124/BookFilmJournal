@@ -1,0 +1,203 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: '构建平台'
+        required: true
+        type: choice
+        default: 'all'
+        options:
+          - all
+          - mac
+          - win
+      publish_release:
+        description: '是否同时创建/更新 GitHub Release'
+        required: false
+        type: boolean
+        default: false
+      tag:
+        description: 'Release 标签（留空则读取 app/config.py 的 APP_VERSION 并加 v 前缀）'
+        required: false
+        type: string
+        default: ''
+      draft:
+        description: '创建为草稿 Release（仅首次创建时生效）'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Syntax Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Compile check
+        run: python -m compileall -q app main.py packaging tools
+
+      - name: Print app version
+        run: python -c "from app.config import APP_VERSION; print('APP_VERSION =', APP_VERSION)"
+
+  build-mac:
+    name: Build macOS (arm64 DMG & ZIP)
+    needs: check
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'mac'
+    # macos-15 为 Apple Silicon 运行器，产物为 arm64
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            requirements-build.txt
+
+      - name: Build macOS packages
+        run: bash packaging/build_macos.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shuyingjilu-mac-arm64
+          path: dist/release/*
+          if-no-files-found: error
+
+  build-win:
+    name: Build Windows (x64 ZIP & Setup)
+    needs: check
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'win'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            requirements-build.txt
+
+      - name: Ensure Inno Setup 6 and Simplified Chinese language file
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(
+            (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+
+          $iscc = $candidates | Select-Object -First 1
+          if (-not $iscc) {
+            Write-Host '未检测到 Inno Setup 6，使用 Chocolatey 安装...'
+            choco install innosetup -y --no-progress
+            $iscc = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw '无法找到 Inno Setup 6 的 ISCC.exe'
+          }
+          Write-Host "ISCC: $iscc"
+
+          $langDir = Join-Path (Split-Path $iscc -Parent) 'Languages'
+          $cnSimplified = Join-Path $langDir 'ChineseSimplified.isl'
+          $cnLegacy = Join-Path $langDir 'Chinese.isl'
+          if (-not (Test-Path $cnSimplified) -and -not (Test-Path $cnLegacy)) {
+            Write-Host '下载 Inno Setup 简体中文语言包 ChineseSimplified.isl...'
+            try {
+              New-Item -ItemType Directory -Force -Path $langDir | Out-Null
+              Invoke-WebRequest -UseBasicParsing `
+                -Uri 'https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/ChineseSimplified.isl' `
+                -OutFile $cnSimplified
+            } catch {
+              Write-Warning "下载简体中文语言包失败（将回退默认语言）：$_"
+            }
+          }
+
+      - name: Build Windows packages
+        shell: cmd
+        env:
+          PYTHON: python
+        run: packaging\build_windows.bat
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shuyingjilu-win-x64
+          path: |
+            dist/ShuyingJilu-*-windows-x64.zip
+            dist/ShuyingJilu-*-windows-x64-setup.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-mac, build-win]
+    if: |
+      always() &&
+      (needs.build-mac.result == 'success' || needs.build-mac.result == 'skipped') &&
+      (needs.build-win.result == 'success' || needs.build-win.result == 'skipped') &&
+      (needs.build-mac.result == 'success' || needs.build-win.result == 'success') &&
+      (startsWith(github.ref, 'refs/tags/v') || inputs.publish_release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            VERSION="$(python3 -c 'from app.config import APP_VERSION; print(APP_VERSION)')"
+            TAG="v${VERSION}"
+          fi
+
+          ls -lh release-assets
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            CREATE_ARGS=(--title "$TAG" --generate-notes)
+            if [ "$INPUT_DRAFT" = "true" ]; then
+              CREATE_ARGS+=(--draft)
+            fi
+            gh release create "$TAG" release-assets/* "${CREATE_ARGS[@]}"
+          fi

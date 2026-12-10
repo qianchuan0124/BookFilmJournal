@@ -10,11 +10,15 @@ set "PORTABLE_ONLY="
 if /i "%~1"=="--portable-only" set "PORTABLE_ONLY=1"
 
 if not exist ".venv\Scripts\python.exe" (
-  where py >nul 2>nul
-  if errorlevel 1 (
-    python -m venv .venv
+  if defined PYTHON (
+    "%PYTHON%" -m venv .venv
   ) else (
-    py -3 -m venv .venv
+    where py >nul 2>nul
+    if errorlevel 1 (
+      python -m venv .venv
+    ) else (
+      py -3 -m venv .venv
+    )
   )
 )
 rem 依赖已装齐时完全离线：先按本地已装版本校验，缺失或版本不符才联网安装。

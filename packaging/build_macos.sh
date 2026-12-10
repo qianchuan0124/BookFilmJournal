@@ -188,7 +188,7 @@ else
   if [ "$LAYOUT_DEPS_OK" = 0 ]; then
     echo "提示：缺少布局依赖，生成不含 .DS_Store 的 DMG" >&2
     build_plain_dmg
-  elif build_dmg_with_layout; then
+  elif [ -z "${CI:-}" ] && build_dmg_with_layout; then
     echo "DMG 安装界面布局完成（Finder 排版）"
   else
     echo "警告：背景别名不可用，退回纯色背景布局" >&2

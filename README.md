@@ -149,6 +149,20 @@ pip install -r requirements-build.txt
 
 Chrome/Edge 仅作为 PNG 内置渲染失败时的回退，不会打进安装包；Calibre 属于可选外部程序，应用内安装会从官方发布地址下载约 200–400 MB 的安装包。
 
+### 自动发布（GitHub Actions）
+
+仓库已配置 [`.github/workflows/release.yml`](.github/workflows/release.yml)，可在云端自动完成语法校验、双端打包并上传到 GitHub Releases，避免本地跨平台构建或上传大体积安装包耗时过长：
+
+- **推送版本标签（推荐）**：提交当前代码并确认 [`app/config.py`](app/config.py) 中的 `APP_VERSION` 后，执行下面命令（会自动清理本地/远端同名的旧标签并重新推送 `v<版本>`），Workflow 将自动执行编译校验，并在 `macos-15`（arm64）与 `windows-latest`（x64）上并行构建安装包，最后自动创建或更新对应的 GitHub Release：
+
+```bash
+python3 tools/release_tag.py
+```
+
+如需指定其他标签名或演练检查，可传参：`python3 tools/release_tag.py v0.1.2` 或 `python3 tools/release_tag.py --dry-run`。
+
+- **手动触发**：也可在 GitHub 仓库的 **Actions → Build and Release → Run workflow** 中按需选择构建平台（`all` / `mac` / `win`）、是否同步发布 Release、指定标签或草稿模式。
+
 ## 🗂 数据存储与备份
 
 源码运行时 SQLite 路径：`data/douban_trace.db`
@@ -283,8 +297,12 @@ GUIDE_PREVIEW_DIR=~/Desktop/preview .venv/bin/python tools/make_guide_images.py
 │       ├── data_page.py        # 应用设置（外观 / Excel / 字数 / 登录 / 本地状态 / 关于）
 │       ├── segmented.py        # 两段式切换控件（已读/未读、影视/书籍）
 │       └── styles.py           # 主题相关的控件样式（卡片、按钮、输入框等）
+├── .github/workflows/
+│   └── release.yml             # GitHub Actions 双端自动打包与发布
 ├── docs/images/                # README 功能展示图片
-├── tools/make_guide_images.py  # 生成功能展示图片
+├── tools/
+│   ├── make_guide_images.py    # 生成功能展示图片
+│   └── release_tag.py          # 一键重建并推送发布标签
 ├── data/                       # SQLite（gitignored）
 ├── cache/                      # 封面、图书/影视元数据、字数缓存（gitignored）
 ├── output/                     # 报告、计划 PNG 与 Excel 导出（gitignored）
