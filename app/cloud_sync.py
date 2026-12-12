@@ -48,6 +48,7 @@ COUNT_TABLES = (
     'records', 'doulists', 'doulist_items', 'plan_folders', 'plan_items',
     'book_words', 'book_meta', 'movie_meta', 'ignored_subjects', 'purged_records',
 )
+LOCAL_ONLY_TABLES = ('local_books', 'kindle_transfers', 'kindle_clippings')
 
 # 只属于当前设备的设置：不写进快照，恢复时保留本机值。
 LOCAL_SETTING_KEYS = (
@@ -63,11 +64,25 @@ LOCAL_SETTING_KEYS = (
     'theme',
     'report_theme',
     'display_avatar',
+    'kindle_preset',
+    'kindle_auto_optimize_import',
+    'kindle_auto_send_missing',
+    'kindle_smtp_host',
+    'kindle_smtp_port',
+    'kindle_smtp_user',
+    'kindle_smtp_sender',
+    'kindle_smtp_receiver',
+    'kindle_smtp_ssl',
+    'kindle_smtp_password_dpapi',
 )
 # 恢复时会用本机值覆盖回去：这些一旦丢了两端都不好恢复，或纯属本机偏好。
 PRESERVE_ON_RESTORE = (
     'douban_cookie', 'book_library_dir', 'cloud_sync_dir',
     'sync_mode', 'theme', 'report_theme', 'display_avatar',
+    'kindle_preset', 'kindle_auto_optimize_import', 'kindle_auto_send_missing',
+    'kindle_smtp_host', 'kindle_smtp_port', 'kindle_smtp_user',
+    'kindle_smtp_sender', 'kindle_smtp_receiver', 'kindle_smtp_ssl',
+    'kindle_smtp_password_dpapi',
 )
 
 SETTING_DIR = 'cloud_sync_dir'
@@ -175,10 +190,13 @@ def state_id(db_path: Optional[Path] = None, conn: Optional[sqlite3.Connection] 
         conn = sqlite3.connect(str(db_path or DB_PATH))
     try:
         digest = hashlib.sha256()
-        tables = [row[0] for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-            " AND name NOT LIKE 'sqlite_%' ORDER BY name"
-        )]
+        tables = [
+            row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+                " AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            )
+            if row[0] not in LOCAL_ONLY_TABLES
+        ]
         placeholders = ','.join('?' for _ in LOCAL_SETTING_KEYS)
         for table in tables:
             digest.update(table.encode('utf-8'))
@@ -1210,6 +1228,11 @@ def create_snapshot(db, force: bool = False, kind: str = KIND_MANUAL) -> dict:
         target.execute(
             f'DELETE FROM settings WHERE key IN ({placeholders})', LOCAL_SETTING_KEYS
         )
+        for table in LOCAL_ONLY_TABLES:
+            try:
+                target.execute(f'DELETE FROM "{table}"')
+            except sqlite3.Error:
+                pass
         _embed_ios_explore_sites(target)
         _mark_marks_authoritative(target)
         _write_movie_meta(target)
@@ -1339,6 +1362,32 @@ def _backup_local_before_restore(db) -> Path:
     return target
 
 
+def _restore_local_only_tables(db, backup_path: Path) -> None:
+    source = sqlite3.connect(str(backup_path))
+    dest = sqlite3.connect(str(db.path))
+    try:
+        for table in LOCAL_ONLY_TABLES:
+            try:
+                cursor = source.execute(f'SELECT * FROM "{table}"')
+                columns = [item[0] for item in cursor.description or []]
+                rows = cursor.fetchall()
+            except sqlite3.Error:
+                continue
+            if not columns:
+                continue
+            placeholders = ','.join('?' for _ in columns)
+            dest.execute(f'DELETE FROM "{table}"')
+            if rows:
+                dest.executemany(
+                    f'INSERT INTO "{table}" ({",".join(columns)}) VALUES ({placeholders})',
+                    rows,
+                )
+        dest.commit()
+    finally:
+        dest.close()
+        source.close()
+
+
 def restore_snapshot(db, manifest: Optional[dict] = None) -> dict:
     """用同步目录中的快照覆盖本地数据库；覆盖前自动备份本地库。"""
     folder = sync_folder(db)
@@ -1365,6 +1414,7 @@ def restore_snapshot(db, manifest: Optional[dict] = None) -> dict:
         source.close()
 
     db._init_schema()
+    _restore_local_only_tables(db, local_backup)
     for key, value in preserved.items():
         if value:
             db.set_setting(key, value)

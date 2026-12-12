@@ -17,12 +17,14 @@ from app.ui.plan_page import PlanPage
 from app.ui.data_page import DataPage
 from app.ui.recycle_page import RecyclePage
 from app.ui.explore_page import ExplorePage
+from app.ui.kindle_page import KindlePage
 from app.ui.connectivity import service as connectivity_service
 
 
 # 页面首次点开时才实例化：一次性建 8 个页面要 200 多毫秒，多数页面启动时用不上。
 _PAGE_FACTORIES = {
     'book_page': lambda window: RecordsPage(window.db, 'book', window),
+    'kindle_page': lambda window: KindlePage(window.db, window),
     'doulist_page': lambda window: DoulistPage(window.db, window),
     'plan_page': lambda window: PlanPage(window.db, window),
     'report_page': lambda window: ReportPage(window.db, window),
@@ -55,13 +57,14 @@ class MainWindow(FluentWindow):
             NavigationItemPosition.TOP, isTransparent=True,
         )
 
-        # 其余页面首次点开时再建：整窗口一次性建 8 个页面要 200 多毫秒，且大多用不上。
+        # 其余页面首次点开时再建：整窗口一次性建 9 个页面要 200 多毫秒，且大多用不上。
         for name, route, icon, text in (
             ('book_page', 'recordsBook', FluentIcon.LIBRARY, '读书记录'),
             ('doulist_page', 'doulistPage', FluentIcon.ALBUM, '我的豆列'),
             ('plan_page', 'planPage', FluentIcon.CALENDAR, '我的计划'),
             ('report_page', 'reportPage', FluentIcon.DOCUMENT, '报告中心'),
             ('explore_page', 'explorePage', FluentIcon.GLOBE, '探索空间'),
+            ('kindle_page', 'kindlePage', FluentIcon.SEND, '本地书库'),
             ('data_page', 'dataPage', FluentIcon.SETTING, '应用设置'),
             ('recycle_page', 'recyclePage', FluentIcon.DELETE, '回收站'),
         ):
@@ -101,7 +104,7 @@ class MainWindow(FluentWindow):
         connectivity_service().finished.connect(self._on_connectivity_finished)
 
     def _on_theme_changed(self) -> None:
-        for name in ('movie_page', 'book_page'):
+        for name in ('movie_page', 'book_page', 'kindle_page'):
             page = self._pages.get(name)
             if page is not None:
                 page.apply_theme()
@@ -189,7 +192,7 @@ class MainWindow(FluentWindow):
             return
         counts = result.get('counts') or {}
         self.mark_pages_dirty(
-            'movie_page', 'book_page', 'doulist_page', 'plan_page', 'report_page', 'data_page',
+            'movie_page', 'book_page', 'kindle_page', 'doulist_page', 'plan_page', 'report_page', 'data_page',
         )
         data_page = self._pages.get('data_page')
         if data_page is not None:
@@ -212,7 +215,7 @@ class MainWindow(FluentWindow):
     def _on_synced(self, result: dict) -> None:
         self._schedule_auto_backup(delay=5000)
         self.mark_pages_dirty(
-            'movie_page', 'book_page', 'doulist_page', 'plan_page', 'data_page', 'report_page',
+            'movie_page', 'book_page', 'kindle_page', 'doulist_page', 'plan_page', 'data_page', 'report_page',
         )
 
     def _on_records_changed(self, media_type: str = '') -> None:
@@ -220,7 +223,7 @@ class MainWindow(FluentWindow):
         # 记录页在改动后已自行刷新；指定类型时另一类型页面不受影响，无需重建。
         if not media_type:
             self.mark_pages_dirty('movie_page', 'book_page')
-        self.mark_pages_dirty('doulist_page', 'plan_page', 'report_page', 'data_page')
+        self.mark_pages_dirty('kindle_page', 'doulist_page', 'plan_page', 'report_page', 'data_page')
 
     def _on_all_records_changed(self) -> None:
         self._on_records_changed()
@@ -232,5 +235,5 @@ class MainWindow(FluentWindow):
 
     def _on_recycle_changed(self) -> None:
         self.mark_pages_dirty(
-            'movie_page', 'book_page', 'doulist_page', 'plan_page', 'report_page', 'data_page',
+            'movie_page', 'book_page', 'kindle_page', 'doulist_page', 'plan_page', 'report_page', 'data_page',
         )

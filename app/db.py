@@ -166,6 +166,51 @@ CREATE TABLE IF NOT EXISTS purged_records (
     purged_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(media_type, subject_id, status)
 );
+CREATE TABLE IF NOT EXISTS local_books (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    authors TEXT NOT NULL DEFAULT '',
+    format TEXT NOT NULL DEFAULT '',
+    path TEXT NOT NULL,
+    size INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL DEFAULT '',
+    cover_path TEXT NOT NULL DEFAULT '',
+    publisher TEXT NOT NULL DEFAULT '',
+    language TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    series TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '',
+    record_id INTEGER NOT NULL DEFAULT 0,
+    managed INTEGER NOT NULL DEFAULT 0,
+    optimized_path TEXT NOT NULL DEFAULT '',
+    optimized_preset TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    deleted_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS kindle_transfers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id INTEGER NOT NULL,
+    device_name TEXT NOT NULL DEFAULT '',
+    device_root TEXT NOT NULL DEFAULT '',
+    target_path TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    finished_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS kindle_clippings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    authors TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT '',
+    page TEXT NOT NULL DEFAULT '',
+    location TEXT NOT NULL DEFAULT '',
+    added_at TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    imported_at TEXT NOT NULL DEFAULT ''
+);
 '''
 
 INDEXES = '''
@@ -181,6 +226,18 @@ CREATE INDEX IF NOT EXISTS idx_plan_items_folder_position
     ON plan_items(folder_id, position);
 CREATE INDEX IF NOT EXISTS idx_plan_folders_type_position
     ON plan_folders(media_type, position);
+CREATE INDEX IF NOT EXISTS idx_local_books_deleted
+    ON local_books(deleted_at);
+CREATE INDEX IF NOT EXISTS idx_local_books_sha
+    ON local_books(sha256);
+CREATE INDEX IF NOT EXISTS idx_local_books_path
+    ON local_books(path);
+CREATE INDEX IF NOT EXISTS idx_kindle_transfers_book
+    ON kindle_transfers(book_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_kindle_clippings_title
+    ON kindle_clippings(title);
+CREATE INDEX IF NOT EXISTS idx_kindle_clippings_kind
+    ON kindle_clippings(kind);
 '''
 
 PLAN_MIGRATE = '''
@@ -2286,3 +2343,304 @@ class Database:
                 INSERT INTO settings(key, value) VALUES(?, ?)
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value
             ''', (key, value))
+
+    def list_local_books(self, search: str = '', limit: int = 2000) -> list[sqlite3.Row]:
+        query = "SELECT * FROM local_books WHERE deleted_at=''"
+        params: list = []
+        text = str(search or '').strip()
+        if text:
+            like = f'%{text}%'
+            query += ' AND (title LIKE ? OR authors LIKE ? OR publisher LIKE ? OR tags LIKE ?)'
+            params.extend([like, like, like, like])
+        query += ' ORDER BY updated_at DESC, id DESC LIMIT ?'
+        params.append(int(limit))
+        with self._connect() as conn:
+            return conn.execute(query, params).fetchall()
+
+    def get_local_book(self, book_id: int) -> Optional[sqlite3.Row]:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM local_books WHERE id=? AND deleted_at=''",
+                (int(book_id),),
+            ).fetchone()
+
+    def find_local_book_by_hash(self, sha256: str) -> Optional[sqlite3.Row]:
+        value = str(sha256 or '').strip()
+        if not value:
+            return None
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM local_books WHERE sha256=? AND deleted_at='' ORDER BY id LIMIT 1",
+                (value,),
+            ).fetchone()
+
+    def find_local_book_by_path(self, path: str) -> Optional[sqlite3.Row]:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM local_books WHERE path=? AND deleted_at='' ORDER BY id LIMIT 1",
+                (str(path),),
+            ).fetchone()
+
+    def add_local_book(self, book: dict) -> int:
+        now = _now()
+        path = str(book.get('path') or '')
+        sha = str(book.get('sha256') or '')
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM local_books WHERE deleted_at=''"
+                " AND (path=? OR (sha256<>'' AND sha256=?)) ORDER BY id LIMIT 1",
+                (path, sha),
+            ).fetchone()
+            if existing:
+                return int(existing['id'])
+            cursor = conn.execute('''
+                INSERT INTO local_books (
+                    title, authors, format, path, size, sha256, cover_path,
+                    publisher, language, description, series, tags, record_id, managed,
+                    optimized_path, optimized_preset, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                str(book.get('title') or ''), str(book.get('authors') or ''),
+                str(book.get('format') or ''), path, int(book.get('size') or 0), sha,
+                str(book.get('cover_path') or ''), str(book.get('publisher') or ''),
+                str(book.get('language') or ''), str(book.get('description') or ''),
+                str(book.get('series') or ''), str(book.get('tags') or ''),
+                int(book.get('record_id') or 0), int(book.get('managed') or 0),
+                '', '', now, now,
+            ))
+            return int(cursor.lastrowid or 0)
+
+    def update_local_book(self, book_id: int, **fields) -> None:
+        allowed = {
+            'title', 'authors', 'format', 'path', 'size', 'sha256', 'cover_path',
+            'publisher', 'language', 'description', 'series', 'tags', 'record_id',
+            'managed', 'optimized_path', 'optimized_preset', 'deleted_at',
+        }
+        updates = {key: value for key, value in fields.items() if key in allowed}
+        if not updates:
+            return
+        updates['updated_at'] = _now()
+        assignments = ', '.join(f'{key}=?' for key in updates)
+        with self._connect() as conn:
+            conn.execute(
+                f'UPDATE local_books SET {assignments} WHERE id=?',
+                (*updates.values(), int(book_id)),
+            )
+
+    def delete_local_book(self, book_id: int) -> None:
+        now = _now()
+        with self._connect() as conn:
+            conn.execute(
+                'UPDATE local_books SET deleted_at=?, updated_at=? WHERE id=?',
+                (now, now, int(book_id)),
+            )
+
+    def record_transfer(self, book_id: int, device_name: str, device_root: str,
+                        target_path: str, status: str, error: str = '') -> int:
+        now = _now()
+        with self._connect() as conn:
+            cursor = conn.execute('''
+                INSERT INTO kindle_transfers (
+                    book_id, device_name, device_root, target_path, status, error,
+                    created_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                int(book_id), str(device_name), str(device_root), str(target_path),
+                str(status), str(error), now, now,
+            ))
+            return int(cursor.lastrowid or 0)
+
+    def list_kindle_transfers(self, search: str = '', limit: int = 500,
+                              status: str = '') -> list[sqlite3.Row]:
+        query = '''
+            SELECT t.*, COALESCE(b.title, '') AS title, COALESCE(b.format, '') AS format
+            FROM kindle_transfers t
+            LEFT JOIN local_books b ON b.id = t.book_id
+        '''
+        params: list = []
+        clauses = []
+        text = str(search or '').strip()
+        if text:
+            like = f'%{text}%'
+            clauses.append('''(
+                b.title LIKE ? OR t.device_name LIKE ? OR t.status LIKE ?
+                OR t.target_path LIKE ? OR t.error LIKE ?
+            )''')
+            params.extend([like, like, like, like, like])
+        if status:
+            clauses.append('t.status = ?')
+            params.append(str(status))
+        if clauses:
+            query += ' WHERE ' + ' AND '.join(clauses)
+        query += ' ORDER BY t.id DESC LIMIT ?'
+        params.append(int(limit))
+        with self._connect() as conn:
+            return conn.execute(query, params).fetchall()
+
+    def clear_kindle_transfers(self, status: str = '', search: str = '') -> int:
+        clauses, params = self._kindle_transfer_filters(status, search, joined=False)
+        where = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+        with self._connect() as conn:
+            cursor = conn.execute('DELETE FROM kindle_transfers' + where, params)
+            return int(cursor.rowcount or 0)
+
+    def _kindle_transfer_filters(self, status: str = '', search: str = '',
+                                 joined: bool = True) -> tuple[list[str], list]:
+        clauses: list[str] = []
+        params: list = []
+        text = str(search or '').strip()
+        if text:
+            like = f'%{text}%'
+            if joined:
+                clauses.append('''(
+                    b.title LIKE ? OR t.device_name LIKE ? OR t.status LIKE ?
+                    OR t.target_path LIKE ? OR t.error LIKE ?
+                )''')
+            else:
+                clauses.append('''(
+                    device_name LIKE ? OR status LIKE ? OR target_path LIKE ?
+                    OR error LIKE ? OR book_id IN (
+                        SELECT id FROM local_books WHERE title LIKE ?
+                    )
+                )''')
+            params.extend([like, like, like, like, like])
+        if status:
+            col = 't.status' if joined else 'status'
+            clauses.append(f'{col} = ?')
+            params.append(str(status))
+        return clauses, params
+
+    def count_kindle_transfers(self, status: str = '', search: str = '') -> int:
+        clauses, params = self._kindle_transfer_filters(status, search, joined=False)
+        where = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+        with self._connect() as conn:
+            row = conn.execute('SELECT COUNT(*) FROM kindle_transfers' + where, params).fetchone()
+        return int(row[0] if row else 0)
+
+    def build_book_record_index(self) -> dict[str, int]:
+        from app.words import title_variants
+
+        index: dict[str, int] = {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, title FROM records WHERE media_type='book' AND deleted_at=''"
+            ).fetchall()
+        for row in rows:
+            rec_id = int(row['id'])
+            for variant in title_variants(row['title'] or ''):
+                index.setdefault(variant, rec_id)
+        return index
+
+    def find_book_record_id(self, title: str,
+                            record_index: Optional[dict[str, int]] = None) -> int:
+        from app.words import title_variants
+
+        variants = title_variants(title)
+        if not variants:
+            return 0
+        lookup = record_index if record_index is not None else self.build_book_record_index()
+        for variant in variants:
+            found = lookup.get(variant)
+            if found:
+                return int(found)
+        return 0
+
+    def local_book_path_in_use(self, path: str, exclude_id: int) -> bool:
+        value = str(path or '')
+        if not value:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                'SELECT 1 FROM local_books WHERE id<>?'
+                ' AND (path=? OR cover_path=? OR optimized_path=?) LIMIT 1',
+                (int(exclude_id), value, value, value),
+            ).fetchone()
+        return row is not None
+
+    def list_deleted_local_books(self) -> list[sqlite3.Row]:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM local_books WHERE deleted_at<>'' ORDER BY deleted_at DESC, id DESC"
+            ).fetchall()
+
+    def get_local_book_any(self, book_id: int) -> Optional[sqlite3.Row]:
+        with self._connect() as conn:
+            return conn.execute(
+                'SELECT * FROM local_books WHERE id=?', (int(book_id),)
+            ).fetchone()
+
+    def restore_local_book(self, book_id: int) -> None:
+        now = _now()
+        with self._connect() as conn:
+            conn.execute(
+                'UPDATE local_books SET deleted_at=?, updated_at=? WHERE id=?',
+                ('', now, int(book_id)),
+            )
+
+    def purge_local_book(self, book_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute('DELETE FROM local_books WHERE id=?', (int(book_id),))
+
+    def import_kindle_clippings(self, entries) -> dict:
+        now = _now()
+        added = 0
+        skipped = 0
+        with self._connect() as conn:
+            for entry in entries:
+                cursor = conn.execute('''
+                    INSERT OR IGNORE INTO kindle_clippings (
+                        fingerprint, title, authors, kind, page, location,
+                        added_at, content, imported_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    str(entry.get('fingerprint') or ''),
+                    str(entry.get('title') or ''),
+                    str(entry.get('authors') or ''),
+                    str(entry.get('kind') or ''),
+                    str(entry.get('page') or ''),
+                    str(entry.get('location') or ''),
+                    str(entry.get('added_at') or ''),
+                    str(entry.get('content') or ''),
+                    now,
+                ))
+                if int(cursor.rowcount or 0):
+                    added += 1
+                else:
+                    skipped += 1
+        return {'added': added, 'skipped': skipped}
+
+    def list_kindle_clippings(self, search: str = '', limit: int = 1000) -> list[sqlite3.Row]:
+        query = 'SELECT * FROM kindle_clippings'
+        params: list = []
+        text = str(search or '').strip()
+        if text:
+            like = f'%{text}%'
+            query += ' WHERE title LIKE ? OR authors LIKE ? OR content LIKE ?'
+            params.extend([like, like, like])
+        query += ' ORDER BY id DESC LIMIT ?'
+        params.append(int(limit))
+        with self._connect() as conn:
+            return conn.execute(query, params).fetchall()
+
+    def count_kindle_clippings(self, search: str = '') -> int:
+        query = 'SELECT COUNT(*) FROM kindle_clippings'
+        params: list = []
+        text = str(search or '').strip()
+        if text:
+            like = f'%{text}%'
+            query += ' WHERE title LIKE ? OR authors LIKE ? OR content LIKE ?'
+            params.extend([like, like, like])
+        with self._connect() as conn:
+            row = conn.execute(query, params).fetchone()
+        return int(row[0] if row else 0)
+
+    def count_kindle_clippings_for_title(self, title: str) -> int:
+        text = str(title or '').strip()
+        if not text:
+            return 0
+        with self._connect() as conn:
+            row = conn.execute(
+                'SELECT COUNT(*) FROM kindle_clippings WHERE title LIKE ?',
+                (f'%{text}%',),
+            ).fetchone()
+        return int(row[0] if row else 0)

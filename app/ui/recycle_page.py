@@ -10,6 +10,7 @@ from qfluentwidgets import (
 
 from app.config import MEDIA_LABELS, MEDIA_NOUNS, READ_LABELS
 from app.db import Database
+from app.kindle.library import LocalLibrary, format_size
 from app.ui.record_card import _cover_pixmap
 from app.ui.scroll_area import SmoothScrollArea
 from app.ui.styles import surface_style, primary_button
@@ -98,13 +99,13 @@ class RecyclePage(QWidget):
         title_box = QVBoxLayout()
         title_box.setSpacing(3)
         title_box.addWidget(TitleLabel('回收站', self))
-        subtitle = BodyLabel('删除的记录、豆列和计划会先移到这里，可随时恢复或彻底删除。', self)
+        subtitle = BodyLabel('删除的记录、豆列、计划和本地书籍会先移到这里，可随时恢复或彻底删除。', self)
         subtitle.setTextColor('#5f6b7a', '#8d95a5')
         title_box.addWidget(subtitle)
         header.addLayout(title_box)
         header.addStretch(1)
         self.type_combo = ComboBox(self)
-        self.type_combo.addItems(['全部', '观影记录', '读书记录', '豆列', '计划文件夹', '计划条目'])
+        self.type_combo.addItems(['全部', '观影记录', '读书记录', '豆列', '计划文件夹', '计划条目', '本地书籍'])
         self.type_combo.setFixedWidth(150)
         self.type_combo.currentIndexChanged.connect(self.refresh)
         header.addWidget(self.type_combo)
@@ -192,6 +193,13 @@ class RecyclePage(QWidget):
             rows.append(('plan_item', row, row['cover_path'] or '',
                          row['title'], ' · '.join(meta_parts)))
 
+    def _add_local_book_rows(self, rows: list) -> None:
+        for row in self.db.list_deleted_local_books():
+            source = '托管' if int(row['managed'] or 0) else '外部'
+            meta = f'{str(row["format"] or "").upper()} · {format_size(row["size"] or 0)} · {source}'
+            rows.append(('local_book', row, row['cover_path'] or '',
+                         row['title'], meta))
+
     def refresh(self) -> None:
         self._clear()
         index = self._current_index()
@@ -206,6 +214,8 @@ class RecyclePage(QWidget):
             self._add_plan_folder_rows(rows)
         if index in (0, 5):
             self._add_plan_item_rows(rows)
+        if index in (0, 6):
+            self._add_local_book_rows(rows)
 
         self.count_label.setText(f'共 {len(rows)} 项')
         if not rows:
@@ -231,6 +241,8 @@ class RecyclePage(QWidget):
             self.db.restore_doulist(item_id)
         elif kind == 'plan_folder':
             self.db.restore_plan_folder(item_id)
+        elif kind == 'local_book':
+            self.db.restore_local_book(item_id)
         else:
             self.db.restore_plan_item(item_id)
         self.refresh()
@@ -254,11 +266,17 @@ class RecyclePage(QWidget):
         if not box.exec():
             return
         counts = self.db.purge_all_recycle()
+        library = LocalLibrary(self.db)
+        local_rows = self.db.list_deleted_local_books()
+        for row in local_rows:
+            library.purge_book(int(row['id']))
+        counts['local_books'] = len(local_rows)
         self.refresh()
         self.changed.emit()
         parts = [f'记录 {counts["records"]} 条', f'豆列 {counts["doulists"]} 个',
                  f'计划文件夹 {counts["plan_folders"]} 个',
-                 f'计划条目 {counts["plan_items"]} 条']
+                 f'计划条目 {counts["plan_items"]} 条',
+                 f'本地书籍 {counts["local_books"]} 本']
         InfoBar.success('已全部清理', '，'.join(parts) + '。', parent=self,
                         position=InfoBarPosition.TOP, duration=6000)
 
@@ -269,6 +287,7 @@ class RecyclePage(QWidget):
         found += len(self.db.list_deleted_doulists())
         found += len(self.db.list_deleted_plan_folders())
         found += len(self.db.list_recycle_plan_items())
+        found += len(self.db.list_deleted_local_books())
         return found
 
     def purge_item(self, kind: str, item_id: int) -> None:
@@ -287,6 +306,8 @@ class RecyclePage(QWidget):
             self.db.hard_delete_doulist(item_id)
         elif kind == 'plan_folder':
             self.db.hard_delete_plan_folder(item_id)
+        elif kind == 'local_book':
+            LocalLibrary(self.db).purge_book(item_id)
         else:
             self.db.hard_delete_plan_item(item_id)
         self.refresh()

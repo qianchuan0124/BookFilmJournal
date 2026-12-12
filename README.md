@@ -199,7 +199,11 @@ python3 tools/release_tag.py
 - `settings`：豆瓣 ID、Cookie、同步方式、皮肤等本地设置；
 - `ignored_subjects`：更换来源时记录的旧豆瓣 ID，同步时跳过，避免重复条目；
 - `book_words`：豆列中尚未建立记录的书籍字数，与记录中的字数一起参与展示与统计；
-- `book_meta`：书籍页数（含手动修正标记），固化在数据库里随快照同步，换设备恢复后无需重新从豆瓣补全；仅在「立即备份」或补全/手动修改页数时写入。
+- `book_meta` / `movie_meta`：书籍页数与影片时长（含手动修正标记），固化在数据库里随快照同步；
+- `purged_records`：回收站彻底删除的墓碑表，随云快照与 Excel 备份跨设备传播；
+- `local_books` / `kindle_transfers` / `kindle_clippings`：本地书库、Kindle 传输记录与标注笔记（仅本机存储，不上传云快照，云恢复时自动保留）。
+
+完整表结构、索引、云同步隔离规则与单元测试清单见 [`docs/data-sync-and-tests.html`](docs/data-sync-and-tests.html)（云同步协议另见 [`docs/云同步与备份协议.md`](docs/云同步与备份协议.md)）。
 
 云同步快照位于同步目录下的 `书影记录/`：`douban_trace_YYYYmmdd_HHMMSS.db` 为一致性数据库快照，`latest.json` 记录最新快照的时间、设备、条数与校验值；每台设备分别保留最近 3 份自动备份与 2 份手动备份（互不覆盖）；内容没有变化时跳过备份；可在同步设置里勾选「自动备份」（数据变动后自动生成快照）与「自动同步」（启动时若云端更新且本机无未备份改动，自动恢复最新数据）。恢复时列出类型、时间与来源设备，可自行选择从哪一份恢复。恢复前会把当前数据库自动备份到 `data/backups/`。快照不包含登录 Cookie、书库路径等本机设置，恢复时保留本机值；书籍页数固化在 `book_meta` 表随快照同步（历史缓存页数在点击「立即备份」时一次性写入，启动与同步都不会自动迁移），封面图片仍保存在本地 `cache/`，恢复后应用只检测缺失的封面并询问是否从豆瓣补全。
 
@@ -244,9 +248,12 @@ PNG 默认由应用内置的 QtWebEngine + QtPdf 直接渲染，无需安装浏�
 ## 🛠 开发
 
 ```bash
-python -m compileall app main.py
+python -m compileall app main.py packaging tools tests
+.venv/bin/python -m unittest discover -s tests -v
 .venv/bin/ruff check app main.py --select F
 ```
+
+数据结构说明与单元测试回归清单见 [`docs/data-sync-and-tests.html`](docs/data-sync-and-tests.html)。
 
 功能展示图片由脚本生成，读取 `GUIDE_PREVIEW_DIR`（默认仓库内 `docs/images/`，缺图的任务会自动跳过）下的界面截图，
 自动加蒙层、挖空高亮与气泡，并对本地路径、豆瓣 ID 做模糊处理：
@@ -299,7 +306,12 @@ GUIDE_PREVIEW_DIR=~/Desktop/preview .venv/bin/python tools/make_guide_images.py
 │       └── styles.py           # 主题相关的控件样式（卡片、按钮、输入框等）
 ├── .github/workflows/
 │   └── release.yml             # GitHub Actions 双端自动打包与发布
-├── docs/images/                # README 功能展示图片
+├── docs/
+│   ├── data-sync-and-tests.html # 数据结构、云同步与单元测试说明
+│   ├── 云同步与备份协议.md     # 云同步与 iOS 侧车协议
+│   └── images/                 # README 功能展示图片
+├── tests/
+│   └── test_kindle.py          # 本地书库 / Kindle / 云同步隔离单元测试
 ├── tools/
 │   ├── make_guide_images.py    # 生成功能展示图片
 │   └── release_tag.py          # 一键重建并推送发布标签

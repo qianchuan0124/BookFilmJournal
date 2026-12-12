@@ -1,0 +1,865 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>书影记录 · 数据结构与单元测试</title>
+<style>
+  :root {
+    --bg:#0f1419; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e;
+    --blue:#58a6ff; --green:#7ee787; --yellow:#e3b341; --red:#ff9c94; --purple:#d2a8ff;
+  }
+  * { box-sizing:border-box; }
+  body {
+    margin:0; padding:28px 20px 80px; background:var(--bg); color:var(--text);
+    font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",Arial,sans-serif;
+  }
+  .wrap { max-width:1180px; margin:0 auto; }
+  h1 { font-size:26px; margin:0 0 5px; letter-spacing:.2px; }
+  .sub { color:var(--muted); margin:0 0 20px; font-size:13.5px; }
+  h2 { font-size:19px; margin:30px 0 12px; padding-bottom:8px; border-bottom:1px solid var(--border); }
+  h3 { font-size:15px; margin:20px 0 8px; }
+  p { margin:7px 0; }
+  .muted { color:var(--muted); }
+  .mono, code, pre { font-family:"SF Mono",Menlo,Consolas,monospace; }
+  code { background:#1c2128; padding:1px 5px; border-radius:4px; color:#a5d6ff; font-size:12.5px; }
+  pre { background:#0b0f14; border:1px solid var(--border); border-radius:8px; padding:12px 14px;
+    overflow-x:auto; font-size:12.5px; line-height:1.55; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:15px 17px; margin:10px 0; }
+  .note { border-left:3px solid #d29922; padding:8px 12px; background:rgba(210,153,34,.08);
+    border-radius:0 6px 6px 0; font-size:13.5px; margin:10px 0; }
+  .note.safe { border-left-color:#2ea043; background:rgba(46,160,67,.08); }
+  .note.danger { border-left-color:#f85149; background:rgba(248,81,73,.08); }
+  table { width:100%; border-collapse:collapse; font-size:13.2px; }
+  th { text-align:left; background:#1c2128; color:var(--muted); font-weight:600; padding:8px 10px;
+    border:1px solid var(--border); font-size:12.4px; }
+  td { padding:7px 10px; border:1px solid var(--border); vertical-align:top; }
+  tr:nth-child(even) td { background:rgba(255,255,255,.015); }
+  .tbl-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(520px,1fr)); gap:14px; }
+  @media (max-width:1100px) { .tbl-grid { grid-template-columns:1fr; } }
+  .group-h { grid-column:1/-1; display:flex; align-items:center; gap:8px; margin:18px 0 0; font-size:16.5px; font-weight:600; }
+  .group-h:first-child { margin-top:0; }
+  .group-h .dot-badge { width:9px; height:9px; border-radius:50%; flex:none; }
+  .group-count { font-size:11.5px; font-weight:500; color:var(--muted); border:1px solid var(--border); border-radius:10px; padding:1px 8px; margin-left:4px; }
+  .group-desc { grid-column:1/-1; color:var(--muted); font-size:12.5px; margin:-6px 0 2px 17px; }
+  .tbl-card { background:var(--card); border:1px solid var(--border); border-radius:10px; overflow:hidden; display:flex; flex-direction:column; }
+  .tbl-head { display:flex; align-items:baseline; gap:10px; padding:10px 14px; border-bottom:1px solid var(--border); background:#1a2029; }
+  .tbl-name { font-weight:700; font-size:14px; font-family:"SF Mono",Menlo,monospace; color:#a5d6ff; }
+  .tbl-purpose { font-size:12px; color:var(--muted); margin-left:auto; text-align:right; }
+  .tbl-card table { font-size:12.4px; }
+  .tbl-card th { padding:6px 10px; font-size:11.8px; }
+  .tbl-card td { padding:5px 10px; vertical-align:top; }
+  .tbl-card tr.pk td { background:rgba(88,166,255,.08); }
+  .tbl-foot { margin-top:auto; padding:8px 14px; border-top:1px dashed var(--border); font-size:12px; color:var(--muted); display:grid; gap:3px; }
+  .tbl-foot b { color:var(--text); font-weight:600; margin-right:6px; }
+  .pk-tag { display:inline-block; font-size:9.5px; font-weight:700; color:#58a6ff; border:1px solid #2f81f7;
+    background:rgba(47,129,247,.14); border-radius:4px; padding:0 4px; margin-left:6px; vertical-align:1px; }
+  .id-tag { display:inline-block; font-size:9.5px; font-weight:700; color:#7ee787; border:1px solid #2ea043;
+    background:rgba(46,160,67,.14); border-radius:4px; padding:0 4px; margin-left:6px; vertical-align:1px; }
+  .fk-tag { display:inline-block; font-size:9.5px; font-weight:700; color:#e3b341; border:1px solid #9e6a03;
+    background:rgba(227,179,65,.14); border-radius:4px; padding:0 4px; margin-left:6px; vertical-align:1px; }
+  .local-tag { display:inline-block; font-size:9.5px; font-weight:700; color:#ff9c94; border:1px solid #f85149;
+    background:rgba(248,81,73,.14); border-radius:4px; padding:0 4px; margin-left:6px; vertical-align:1px; }
+  .tag { display:inline-block; padding:1px 8px; border-radius:999px; font-size:11.5px; font-weight:700;
+    color:#0d1117; font-family:"SF Mono",Menlo,monospace; }
+  .tag.blue { background:#58a6ff; } .tag.green { background:#7ee787; } .tag.yellow { background:#e3b341; }
+  .tag.red { background:#ff9c94; } .tag.purple { background:#d2a8ff; }
+  .stat-row { display:flex; gap:12px; flex-wrap:wrap; }
+  .stat { flex:1 1 150px; background:#1c2128; border:1px solid var(--border); border-radius:8px; padding:11px 14px; }
+  .stat b { display:block; font-size:24px; line-height:1.2; color:#58a6ff; font-family:"SF Mono",Menlo,monospace; }
+  .stat span { color:var(--muted); font-size:12px; }
+  .rel-card { background:var(--card); border:1px solid var(--border); border-left:3px solid #58a6ff; border-radius:8px; padding:11px 14px; }
+  .rel-title { font-size:13px; font-weight:700; margin-bottom:5px; color:#a5d6ff; font-family:"SF Mono",Menlo,monospace; }
+  .rel-body { color:var(--muted); font-size:12.5px; line-height:1.7; }
+  .rel-body strong { color:var(--text); }
+  .tabs { display:flex; gap:6px; border-bottom:1px solid var(--border); margin:18px 0 0; overflow-x:auto; }
+  .tabs button { background:transparent; border:1px solid transparent; border-bottom:none; color:var(--muted);
+    padding:10px 16px; font-size:13.5px; cursor:pointer; border-radius:8px 8px 0 0; font-family:inherit; white-space:nowrap; }
+  .tabs button:hover { color:var(--text); background:rgba(255,255,255,.03); }
+  .tabs button.active { color:var(--text); background:var(--card); border-color:var(--border); font-weight:600; }
+  .panel { display:none; } .panel.active { display:block; }
+  .two { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  @media (max-width:900px) { .two { grid-template-columns:1fr; } }
+  .kv { display:grid; grid-template-columns:170px 1fr; border:1px solid var(--border); border-radius:8px; overflow:hidden; }
+  .kv > div { padding:7px 10px; border-bottom:1px solid var(--border); font-size:12.8px; }
+  .kv > div:nth-child(odd) { background:#1c2128; color:var(--muted); }
+  .kv > div:nth-last-child(-n+2) { border-bottom:none; }
+  .small { font-size:12px; }
+  .ok { color:var(--green); font-weight:600; }
+  .status { display:inline-block; margin-top:8px; padding:1px 7px; border-radius:999px; font-size:10.5px; font-weight:700; letter-spacing:.2px; }
+  .status.auto { color:#7ee787; background:rgba(46,160,67,.14); border:1px solid #2ea043; }
+  .status.build { color:#d2a8ff; background:rgba(163,113,247,.14); border:1px solid #a371f7; }
+  .status.manual { color:#e3b341; background:rgba(227,179,65,.12); border:1px solid #9e6a03; }
+  .test-time { display:inline-block; margin:8px 0 0 6px; padding:1px 7px; border-radius:999px; font-size:10.5px;
+    color:#8b949e; background:#1c2128; border:1px solid var(--border); font-family:"SF Mono",Menlo,monospace; }
+  .case-detail { margin-top:9px; padding:8px 10px; border-left:2px solid #30363d; border-radius:0 5px 5px 0;
+    background:#0f1419; color:#c9d1d9; font-size:12.2px; line-height:1.65; }
+  .case-detail p { margin:3px 0; }
+  .case-detail b { color:#e6edf3; font-weight:600; }
+  .case-detail ul { margin:4px 0 0 16px; padding:0; }
+  .case-detail li { margin:2px 0; }
+  .issue-card .rel-title { margin-bottom:6px; }
+  .issue-card .rel-body { line-height:1.65; }
+  @media (max-width:640px) {
+    body { padding:18px 12px 60px; }
+    .kv { grid-template-columns:1fr; }
+    .kv > div:nth-child(odd) { border-bottom:none; padding-bottom:2px; }
+    .kv > div:nth-child(even) { padding-top:2px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>书影记录 · 数据结构与单元测试</h1>
+<p class="sub">SQLite 主库（14 张表 / 12 个索引） · 云快照与 iOS v1.3 侧车 · 本地书库 / Kindle 本机隔离 · 问题复盘与 unittest</p>
+
+<div class="tabs">
+  <button type="button" class="active" onclick="show(0)">① 存储总览</button>
+  <button type="button" onclick="show(1)">② SQLite 表结构</button>
+  <button type="button" onclick="show(2)">③ 索引与表关系</button>
+  <button type="button" onclick="show(3)">④ 云同步与辅助文件</button>
+  <button type="button" onclick="show(4)">⑤ 数据约定</button>
+  <button type="button" onclick="show(5)">⑥ 问题与测试</button>
+</div>
+
+<!-- ======================== TAB 0: 存储总览 ======================== -->
+<div class="panel active" id="p0">
+  <h2>存储分层</h2>
+  <div class="stat-row">
+    <div class="stat"><b>14</b><span>SQLite 数据表</span></div>
+    <div class="stat"><b>12</b><span>显式查询索引</span></div>
+    <div class="stat"><b>3</b><span>本机专属表（不上云）</span></div>
+    <div class="stat"><b>v1.3</b><span>iOS 侧车兼容协议</span></div>
+  </div>
+
+  <div class="card">
+    <table>
+      <tr><th style="width:180px">层次</th><th style="width:330px">位置</th><th>职责</th></tr>
+      <tr>
+        <td><b>SQLite 主库</b></td>
+        <td class="mono">data/douban_trace.db<br><span class="muted small">打包态：~/Library/Application Support/书影记录/data/douban_trace.db<br>Windows：%APPDATA%\书影记录\data\douban_trace.db</span></td>
+        <td>观影/读书记录、豆列、计划、页数/时长/字数元数据、同步抑制表、应用配置、以及本地电子书与 Kindle 数据的本地事实源；可通过环境变量 <code>SHUYINGJILU_HOME</code> 覆盖根目录</td>
+      </tr>
+      <tr>
+        <td><b>本地电子书托管库</b></td>
+        <td class="mono">data/books/<br>data/books/optimized/</td>
+        <td>导入书库时托管复制的电子书原件与面向 Kindle 预设转换后的优化文件（仅本机存储，不进入云快照）</td>
+      </tr>
+      <tr>
+        <td><b>恢复前安全备份</b></td>
+        <td class="mono">data/backups/douban_trace_before_restore_*.db</td>
+        <td>每次从云快照恢复前自动复制当前 SQLite 主库，最多保留最近 <code>5</code> 份，用于异常回退与本机专属表/封面回填</td>
+      </tr>
+      <tr>
+        <td><b>封面与元数据缓存</b></td>
+        <td class="mono">cache/covers/ · cache/book_covers/ · cache/profile/<br>cache/book_meta.json · movie_meta.json · book_words.json</td>
+        <td>豆瓣封面、电子书封面、用户头像以及图书页数/影视时长/字数 JSON 缓存；普通封面不上云，自定义封面以 base64 随侧车同步</td>
+      </tr>
+      <tr>
+        <td><b>系统凭据存储</b></td>
+        <td class="mono">macOS Keychain (com.shuyingjilu.kindle.smtp)<br>Windows DPAPI (settings.kindle_smtp_password_dpapi)</td>
+        <td>Kindle SMTP 发件邮箱密码：macOS 经 <code>security -i</code> 写入系统钥匙串；Windows 经 <code>CryptProtectData</code> 加密保存且被 <code>LOCAL_SETTING_KEYS</code> 排除出云快照</td>
+      </tr>
+      <tr>
+        <td><b>云同步目录</b></td>
+        <td class="mono">&lt;同步根目录&gt;/书影记录/<br>douban_trace_*.db · *.db.ios.json<br>latest.json · devices.json</td>
+        <td>iCloud 云盘 / OneDrive / Dropbox / 自定义目录（或 <code>SHUYINGJILU_SYNC_DIR</code>）；写入 SQLite 一致性快照、清单、设备表与 iOS v1.3 侧车</td>
+      </tr>
+      <tr>
+        <td><b>报告与导出产物</b></td>
+        <td class="mono">output/reports/<br>output/plans/</td>
+        <td>月报 / 年报 / 自定义范围 HTML 与 PNG、海报墙 <code>*_wall.jpg</code>、计划清单 PNG 及 Excel 导出文件</td>
+      </tr>
+    </table>
+  </div>
+
+  <h2>表清单（14 张）</h2>
+  <div class="card">
+    <table>
+      <tr><th style="width:120px">分组</th><th style="width:190px">表名</th><th style="width:210px">主键 / 业务唯一键</th><th style="width:110px">云同步</th><th>用途</th></tr>
+      <tr>
+        <td><span class="tag green">核心记录</span></td>
+        <td class="mono">records</td>
+        <td class="mono">id；UQ(media_type, subject_id, status)</td>
+        <td><span class="ok">同步</span></td>
+        <td>观影/读书记录（含看过/想看、本地覆盖标记与软删除）</td>
+      </tr>
+      <tr>
+        <td><span class="tag yellow">豆列与计划</span></td>
+        <td class="mono">doulists</td>
+        <td class="mono">id；UQ(douban_id)</td>
+        <td><span class="ok">同步</span></td>
+        <td>创建与关注的豆瓣片单 / 书单及本地豆列</td>
+      </tr>
+      <tr>
+        <td><span class="tag yellow">豆列与计划</span></td>
+        <td class="mono">doulist_items</td>
+        <td class="mono">id；UQ(doulist_id, media_type, subject_id)</td>
+        <td><span class="ok">同步</span></td>
+        <td>豆列条目明细（含状态、时长、页数、字数、年份与上映日期）</td>
+      </tr>
+      <tr>
+        <td><span class="tag yellow">豆列与计划</span></td>
+        <td class="mono">plan_folders</td>
+        <td class="mono">id；UQ(media_type, title)</td>
+        <td><span class="ok">同步</span></td>
+        <td>观影/读书计划文件夹与排序</td>
+      </tr>
+      <tr>
+        <td><span class="tag yellow">豆列与计划</span></td>
+        <td class="mono">plan_items</td>
+        <td class="mono">id；UQ(folder_id, media_type, subject_id)</td>
+        <td><span class="ok">同步</span></td>
+        <td>计划文件夹内的待看/待读作品条目</td>
+      </tr>
+      <tr>
+        <td><span class="tag blue">元数据缓存</span></td>
+        <td class="mono">book_words</td>
+        <td class="mono">subject_id</td>
+        <td><span class="ok">同步</span></td>
+        <td>豆列中尚未建记录的书籍字数与匹配文件路径</td>
+      </tr>
+      <tr>
+        <td><span class="tag blue">元数据缓存</span></td>
+        <td class="mono">book_meta</td>
+        <td class="mono">subject_id</td>
+        <td><span class="ok">同步</span></td>
+        <td>书籍页数（含手动修正标记 <code>pages_manual</code>）</td>
+      </tr>
+      <tr>
+        <td><span class="tag blue">元数据缓存</span></td>
+        <td class="mono">movie_meta</td>
+        <td class="mono">subject_id</td>
+        <td><span class="ok">同步</span></td>
+        <td>影片时长分钟数（含手动修正标记 <code>duration_manual</code>）</td>
+      </tr>
+      <tr>
+        <td><span class="tag purple">配置与抑制</span></td>
+        <td class="mono">settings</td>
+        <td class="mono">key</td>
+        <td>部分过滤</td>
+        <td>键值配置；22 个本机专属键不进快照，恢复时保留 17 个关键本机键</td>
+      </tr>
+      <tr>
+        <td><span class="tag purple">配置与抑制</span></td>
+        <td class="mono">ignored_subjects</td>
+        <td class="mono">PK(media_type, subject_id)</td>
+        <td><span class="ok">同步</span></td>
+        <td>换源后被忽略的旧豆瓣条目 ID，防止同步重新加回</td>
+      </tr>
+      <tr>
+        <td><span class="tag purple">配置与抑制</span></td>
+        <td class="mono">purged_records</td>
+        <td class="mono">PK(media_type, subject_id, status)</td>
+        <td><span class="ok">同步</span></td>
+        <td>回收站「彻底删除」的墓碑表，防止同步或旧 Excel 复活记录</td>
+      </tr>
+      <tr>
+        <td><span class="tag red">本机书库</span></td>
+        <td class="mono">local_books</td>
+        <td class="mono">id</td>
+        <td><span class="muted">仅本机</span></td>
+        <td>本地电子书库条目、SHA-256 去重、封面、Calibre 元数据与 Kindle 优化路径</td>
+      </tr>
+      <tr>
+        <td><span class="tag red">本机书库</span></td>
+        <td class="mono">kindle_transfers</td>
+        <td class="mono">id</td>
+        <td><span class="muted">仅本机</span></td>
+        <td>USB 推送 / 邮件发送到 Kindle 的传输历史与错误状态</td>
+      </tr>
+      <tr>
+        <td><span class="tag red">本机书库</span></td>
+        <td class="mono">kindle_clippings</td>
+        <td class="mono">id；UQ(fingerprint)</td>
+        <td><span class="muted">仅本机</span></td>
+        <td>从 <code>My Clippings.txt</code> 导入的 Kindle 标注、笔记与书签</td>
+      </tr>
+    </table>
+    <div class="note"><b>本机隔离设计</b>：<code>local_books</code>、<code>kindle_transfers</code>、<code>kindle_clippings</code> 三张表属于 <code>LOCAL_ONLY_TABLES</code>，因为其中包含当前设备的本地文件路径与 USB/邮件传输日志，既不参与云同步指纹 <code>state_id</code>，写出快照前会被清空，云恢复后自动从本机恢复前备份还原。</div>
+  </div>
+</div>
+
+<!-- ======================== TAB 1: SQLite 表结构 ======================== -->
+<div class="panel" id="p1">
+  <h2>SQLite 表结构（14 张）</h2>
+  <p class="muted">定义位于 <code>app/db.py</code> 的 <code>SCHEMA</code>，旧版本数据库与旧云快照在 <code>Database._init_schema()</code> 中自动补列与迁移。</p>
+
+  <div class="tbl-grid">
+    <!-- Group 1: 核心记录 -->
+    <div class="group-h"><span class="dot-badge" style="background:#2ea043"></span><span>核心记录</span><span class="group-count">1 张</span></div>
+    <div class="group-desc">观影与读书的主数据表，支持同作品多状态（<code>done</code> / <code>wish</code>）、本地覆盖保护与软删除。</div>
+
+    <div class="tbl-card" style="grid-column:1/-1">
+      <div class="tbl-head"><span class="tbl-name">records</span><span class="tbl-purpose">观影 / 读书记录主表（24 列）</span></div>
+      <table>
+        <tr><th style="width:190px">字段</th><th style="width:140px">类型</th><th style="width:120px">默认值</th><th>说明</th></tr>
+        <tr class="pk"><td class="mono">id<span class="pk-tag">PK</span></td><td class="mono">INTEGER</td><td class="mono">AUTOINCREMENT</td><td>行主键</td></tr>
+        <tr><td class="mono">media_type<span class="id-tag">UQ</span></td><td class="mono">TEXT NOT NULL</td><td class="mono">-</td><td><code>movie</code>（影视）或 <code>book</code>（书籍）</td></tr>
+        <tr><td class="mono">subject_id<span class="id-tag">UQ</span></td><td class="mono">TEXT NOT NULL</td><td class="mono">-</td><td>豆瓣条目 ID，或手动补录生成的 <code>manual_*</code> ID</td></tr>
+        <tr><td class="mono">status<span class="id-tag">UQ</span></td><td class="mono">TEXT NOT NULL</td><td class="mono">'done'</td><td><code>done</code>（看过/读过）或 <code>wish</code>（想看/想读）；参与唯一键，报告仅统计 <code>done</code></td></tr>
+        <tr><td class="mono">title</td><td class="mono">TEXT NOT NULL</td><td class="mono">-</td><td>作品标题</td></tr>
+        <tr><td class="mono">url</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>豆瓣条目链接</td></tr>
+        <tr><td class="mono">cover_url</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>远端封面 URL</td></tr>
+        <tr><td class="mono">cover_path</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>本地封面路径（相对项目/数据根目录，支持自定义封面）</td></tr>
+        <tr><td class="mono">rating</td><td class="mono">INTEGER NOT NULL</td><td class="mono">0</td><td>评分（0–5 星，0 表示未评分）</td></tr>
+        <tr><td class="mono">marked_date</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>豆瓣原始标记日期（<code>YYYY-MM-DD</code>）</td></tr>
+        <tr><td class="mono">effective_date</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>本地生效日期，列表分组与月报/年报统计均以此字段为准</td></tr>
+        <tr><td class="mono">date_overridden</td><td class="mono">INTEGER NOT NULL</td><td class="mono">0</td><td>为 1 时全量同步不覆盖 <code>effective_date</code></td></tr>
+        <tr><td class="mono">rating_overridden</td><td class="mono">INTEGER NOT NULL</td><td class="mono">0</td><td>为 1 时全量同步不覆盖 <code>rating</code></td></tr>
+        <tr><td class="mono">comment_overridden</td><td class="mono">INTEGER NOT NULL</td><td class="mono">0</td><td>为 1 时全量同步不覆盖 <code>comment</code></td></tr>
+        <tr><td class="mono">comment</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>短评 / 感想</td></tr>
+        <tr><td class="mono">intro</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>条目简介（用于补解析影片时长、年份等信息）</td></tr>
+        <tr><td class="mono">word_count</td><td class="mono">INTEGER NOT NULL</td><td class="mono">0</td><td>本地电子书字数统计</td></tr>
+        <tr><td class="mono">book_file</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>字数统计匹配到的本地电子书路径</td></tr>
+        <tr><td class="mono">source</td><td class="mono">TEXT NOT NULL</td><td class="mono">'douban'</td><td>来源：<code>douban</code> / <code>manual</code> / <code>excel</code>；<code>manual</code> 记录不会被豆瓣同步移除</td></tr>
+        <tr><td class="mono">synced_at</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>最近同步时间</td></tr>
+        <tr><td class="mono">created_at</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>创建时间</td></tr>
+        <tr><td class="mono">updated_at</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>最近更新时间</td></tr>
+        <tr><td class="mono">deleted_at</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>软删除时间；非空表示在回收站中</td></tr>
+        <tr><td class="mono">deleted_by</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>删除来源：<code>user</code>（手动删除）或 <code>sync</code>（豆瓣同步移除，再次出现可自动恢复）</td></tr>
+      </table>
+      <div class="tbl-foot">
+        <div><b>唯一约束</b><code>UNIQUE(media_type, subject_id, status)</code></div>
+        <div><b>索引</b><code>idx_records_type_date(media_type, effective_date DESC)</code> · <code>idx_records_type_status_date(media_type, status, effective_date DESC)</code></div>
+      </div>
+    </div>
+
+    <!-- Group 2: 豆列与计划 -->
+    <div class="group-h"><span class="dot-badge" style="background:#e3b341"></span><span>豆列与计划</span><span class="group-count">4 张</span></div>
+    <div class="group-desc">片单 / 书单（豆列）与个人观影 / 阅读计划文件夹，均支持拖拽排序与软删除。</div>
+
+    <div class="tbl-card">
+      <div class="tbl-head"><span class="tbl-name">doulists</span><span class="tbl-purpose">豆列主表（10 列）</span></div>
+      <table>
+        <tr><th style="width:140px">字段</th><th style="width:120px">类型</th><th>说明</th></tr>
+        <tr class="pk"><td class="mono">id<span class="pk-tag">PK</span></td><td class="mono">INTEGER</td><td>自增主键</td></tr>
+        <tr><td class="mono">media_type</td><td class="mono">TEXT</td><td><code>movie</code> / <code>book</code>，默认 <code>'movie'</code></td></tr>
+        <tr><td class="mono">douban_id<span class="id-tag">UQ</span></td><td class="mono">TEXT UNIQUE</td><td>豆瓣豆列 ID（iOS 本地豆列为 <code>ios-local-&lt;UUID&gt;</code>）</td></tr>
+        <tr><td class="mono">title</td><td class="mono">TEXT</td><td>豆列名称</td></tr>
+        <tr><td class="mono">url</td><td class="mono">TEXT</td><td>豆列链接</td></tr>
+        <tr><td class="mono">item_count</td><td class="mono">INTEGER</td><td>豆瓣端声明条目数，默认 0</td></tr>
+        <tr><td class="mono">relation</td><td class="mono">TEXT</td><td>关系：<code>created</code>（创建）或关注等，默认 <code>'created'</code></td></tr>
+        <tr><td class="mono">position</td><td class="mono">INTEGER</td><td>展示顺序（全局连续序号）</td></tr>
+        <tr><td class="mono">synced_at</td><td class="mono">TEXT</td><td>同步时间</td></tr>
+        <tr><td class="mono">deleted_at</td><td class="mono">TEXT</td><td>软删除时间，空串为活跃</td></tr>
+      </table>
+      <div class="tbl-foot"><div><b>唯一约束</b><code>UNIQUE(douban_id)</code></div></div>
+    </div>
+
+    <div class="tbl-card">
+      <div class="tbl-head"><span class="tbl-name">doulist_items</span><span class="tbl-purpose">豆列条目（19 列）</span></div>
+      <table>
+        <tr><th style="width:140px">字段</th><th style="width:120px">类型</th><th>说明</th></tr>
+        <tr class="pk"><td class="mono">id<span class="pk-tag">PK</span></td><td class="mono">INTEGER</td><td>自增主键</td></tr>
+        <tr><td class="mono">doulist_id<span class="fk-tag">FK</span><span class="id-tag">UQ</span></td><td class="mono">INTEGER</td><td>引用 <code>doulists(id) ON DELETE CASCADE</code></td></tr>
+        <tr><td class="mono">media_type<span class="id-tag">UQ</span></td><td class="mono">TEXT</td><td><code>movie</code> / <code>book</code></td></tr>
+        <tr><td class="mono">subject_id<span class="id-tag">UQ</span></td><td class="mono">TEXT</td><td>豆瓣条目 ID</td></tr>
+        <tr><td class="mono">title / url</td><td class="mono">TEXT</td><td>标题与链接</td></tr>
+        <tr><td class="mono">cover_url / cover_path</td><td class="mono">TEXT</td><td>封面地址与本地路径（缺省可向 <code>records</code> 借用）</td></tr>
+        <tr><td class="mono">rating / comment / intro</td><td class="mono">INT / TEXT</td><td>评分、评语、简介</td></tr>
+        <tr><td class="mono">position / create_time</td><td class="mono">INT / TEXT</td><td>豆列内顺序与加入时间</td></tr>
+        <tr><td class="mono">status</td><td class="mono">TEXT</td><td>阅读/观影状态，默认 <code>'done'</code></td></tr>
+        <tr><td class="mono">duration_minutes</td><td class="mono">INTEGER</td><td>影片时长（分钟），默认 0；用于补种 <code>movie_meta</code></td></tr>
+        <tr><td class="mono">pages / word_count</td><td class="mono">INTEGER</td><td>页数与字数，默认 0</td></tr>
+        <tr><td class="mono">year / release_date</td><td class="mono">TEXT</td><td>年份与上映/出版日期（兼容 iOS 与 Excel 双向无损）</td></tr>
+      </table>
+      <div class="tbl-foot">
+        <div><b>唯一约束</b><code>UNIQUE(doulist_id, media_type, subject_id)</code></div>
+        <div><b>索引</b><code>idx_doulist_items_list(doulist_id, position)</code></div>
+      </div>
+    </div>
+
+    <div class="tbl-card">
+      <div class="tbl-head"><span class="tbl-name">plan_folders</span><span class="tbl-purpose">计划文件夹（7 列）</span></div>
+      <table>
+        <tr><th style="width:140px">字段</th><th style="width:120px">类型</th><th>说明</th></tr>
+        <tr class="pk"><td class="mono">id<span class="pk-tag">PK</span></td><td class="mono">INTEGER</td><td>自增主键</td></tr>
+        <tr><td class="mono">media_type<span class="id-tag">UQ</span></td><td class="mono">TEXT</td><td><code>movie</code> / <code>book</code></td></tr>
+        <tr><td class="mono">title<span class="id-tag">UQ</span></td><td class="mono">TEXT</td><td>文件夹名称，同媒体类型唯一</td></tr>
+        <tr><td class="mono">note</td><td class="mono">TEXT</td><td>文件夹备注</td></tr>
+        <tr><td class="mono">position</td><td class="mono">INTEGER</td><td>排序序号，默认 0</td></tr>
+        <tr><td class="mono">created_at</td><td class="mono">TEXT</td><td>创建时间</td></tr>
+        <tr><td class="mono">deleted_at</td><td class="mono">TEXT</td><td>软删除时间</td></tr>
+      </table>
+      <div class="tbl-foot">
+        <div><b>唯一约束</b><code>UNIQUE(media_type, title)</code></div>
+        <div><b>索引</b><code>idx_plan_folders_type_position(media_type, position)</code></div>
+      </div>
+    </div>
+
+    <div class="tbl-card">
+      <div class="tbl-head"><span class="tbl-name">plan_items</span><span class="tbl-purpose">计划条目（16 列）</span></div>
+      <table>
+        <tr><th style="width:140px">字段</th><th style="width:120px">类型</th><th>说明</th></tr>
+        <tr class="pk"><td class="mono">id<span class="pk-tag">PK</span></td><td class="mono">INTEGER</td><td>自增主键</td></tr>
+        <tr><td class="mono">folder_id<span class="id-tag">UQ</span></td><td class="mono">INTEGER</td><td>所属 <code>plan_folders.id</code>（逻辑外键，默认 0）</td></tr>
+        <tr><td class="mono">media_type<span class="id-tag">UQ</span></td><td class="mono">TEXT</td><td><code>movie</code> / <code>book</code></td></tr>
+        <tr><td class="mono">subject_id<span class="id-tag">UQ</span></td><td class="mono">TEXT</td><td>作品豆瓣 ID</td></tr>
+        <tr><td class="mono">title / url</td><td class="mono">TEXT</td><td>标题与链接</td></tr>
+        <tr><td class="mono">cover_url / cover_path</td><td class="mono">TEXT</td><td>封面地址与本地路径</td></tr>
+        <tr><td class="mono">source / source_id</td><td class="mono">TEXT</td><td>来源类型（如想看/豆列）与来源 ID</td></tr>
+        <tr><td class="mono">note</td><td class="mono">TEXT</td><td>条目备注</td></tr>
+        <tr><td class="mono">position</td><td class="mono">INTEGER</td><td>文件夹内顺序</td></tr>
+        <tr><td class="mono">created_at / deleted_at</td><td class="mono">TEXT</td><td>创建时间与软删除时间</td></tr>
+        <tr><td class="mono">status / release_date</td><td class="mono">TEXT</td><td>状态（默认 <code>'done'</code>）与上映/出版日期</td></tr>
+      </table>
+      <div class="tbl-foot">
+        <div><b>唯一约束</b><code>UNIQUE(folder_id, media_type, subject_id)</code></div>
+        <div><b>索引</b><code>idx_plan_items_type_position(media_type, position)</code> · <code>idx_plan_items_folder_position(folder_id, position)</code></div>
+      </div>
+    </div>
+
+    <!-- Group 3: 元数据与统计缓存 -->
+    <div class="group-h"><span class="dot-badge" style="background:#1f6feb"></span><span>元数据与统计缓存</span><span class="group-count">3 张</span></div>
+    <div class="group-desc">按 <code>subject_id</code> 固化页数、时长与字数到 SQLite，随云快照同步，换机恢复后无需重新抓取豆瓣。</div>
+
+    <div class="tbl-card">
+      <div class="tbl-head"><span class="tbl-name">book_words</span><span class="tbl-purpose">书籍字数表（4 列）</span></div>
+      <table>
+        <tr><th style="width:140px">字段</th><th style="width:120px">类型</th><th>说明</th></tr>
+        <tr class="pk"><td class="mono">subject_id<span class="pk-tag">PK</span></td><td class="mono">TEXT</td><td>豆瓣书籍 ID</td></tr>
+        <tr><td class="mono">word_count</td><td class="mono">INTEGER</td><td>统计字数，默认 0</td></tr>
+        <tr><td class="mono">book_file</td><td class="mono">TEXT</td><td>匹配到的电子书文件名/路径</td></tr>
+        <tr><td class="mono">updated_at</td><td class="mono">TEXT</td><td>更新时间</td></tr>
+      </table>
+      <div class="tbl-foot"><div><b>用途</b>补充豆列中尚未建立 <code>records</code> 的书籍字数</div></div>
+    </div>
+
+    <div class="tbl-card">
+      <div class="tbl-head"><span class="tbl-name">book_meta</span><span class="tbl-purpose">书籍页数表（4 列）</span></div>
+      <table>
+        <tr><th style="width:140px">字段</th><th style="width:120px">类型</th><th>说明</th></tr>
+        <tr class="pk"><td class="mono">subject_id<span class="pk-tag">PK</span></td><td class="mono">TEXT</td><td>豆瓣书籍 ID</td></tr>
+        <tr><td class="mono">pages</td><td class="mono">INTEGER</td><td>总页数，默认 0</td></tr>
+        <tr><td class="mono">pages_manual</td><td class="mono">INTEGER</td><td>1 表示手动修正，自动补全与侧车回填不覆盖</td></tr>
+        <tr><td class="mono">updated_at</td><td class="mono">TEXT</td><td>更新时间</td></tr>
+      </table>
+      <div class="tbl-foot"><div><b>缓存同步</b>与 <code>cache/book_meta.json</code> 双向同步</div></div>
+    </div>
+
+    <div class="tbl-card">
+      <div class="tbl-head"><span class="tbl-name">movie_meta</span><span class="tbl-purpose">影片时长表（4 列）</span></div>
+      <table>
+        <tr><th style="width:140px">字段</th><th style="width:120px">类型</th><th>说明</th></tr>
+        <tr class="pk"><td class="mono">subject_id<span class="pk-tag">PK</span></td><td class="mono">TEXT</td><td>豆瓣影视 ID</td></tr>
+        <tr><td class="mono">duration_minutes</td><td class="mono">INTEGER</td><td>片长（分钟），默认 0</td></tr>
+        <tr><td class="mono">duration_manual</td><td class="mono">INTEGER</td><td>1 表示手动修正，自动解析与侧车回填不覆盖</td></tr>
+        <tr><td class="mono">updated_at</td><td class="mono">TEXT</td><td>更新时间</td></tr>
+      </table>
+      <div class="tbl-foot"><div><b>缓存同步</b>与 <code>cache/movie_meta.json</code> 双向同步；iOS v1.3 对齐</div></div>
+    </div>
+
+    <!-- Group 4: 配置与同步抑制 -->
+    <div class="group-h"><span class="dot-badge" style="background:#a371f7"></span><span>配置与同步抑制</span><span class="group-count">3 张</span></div>
+    <div class="group-desc">应用设置键值表，以及防止豆瓣同步/Excel 导入把换源旧条目或已彻底删除条目重新带回来的抑制表。</div>
+
+    <div class="tbl-card">
+      <div class="tbl-head"><span class="tbl-name">settings</span><span class="tbl-purpose">应用配置键值表（2 列）</span></div>
+      <table>
+        <tr><th style="width:140px">字段</th><th style="width:120px">类型</th><th>说明</th></tr>
+        <tr class="pk"><td class="mono">key<span class="pk-tag">PK</span></td><td class="mono">TEXT</td><td>配置键（如 <code>douban_id</code>、<code>explore_sites</code>、<code>theme</code>、<code>kindle_*</code>）</td></tr>
+        <tr><td class="mono">value</td><td class="mono">TEXT</td><td>字符串或 JSON 值，默认空串</td></tr>
+      </table>
+      <div class="tbl-foot"><div><b>同步规则</b><code>LOCAL_SETTING_KEYS</code>（22 键）不进云快照；<code>snapshot_marks_version</code> 仅在快照中存在</div></div>
+    </div>
+
+    <div class="tbl-card">
+      <div class="tbl-head"><span class="tbl-name">ignored_subjects</span><span class="tbl-purpose">换源忽略表（3 列）</span></div>
+      <table>
+        <tr><th style="width:140px">字段</th><th style="width:120px">类型</th><th>说明</th></tr>
+        <tr class="pk"><td class="mono">media_type<span class="pk-tag">PK</span></td><td class="mono">TEXT</td><td><code>movie</code> / <code>book</code></td></tr>
+        <tr class="pk"><td class="mono">subject_id<span class="pk-tag">PK</span></td><td class="mono">TEXT</td><td>换源后需忽略的旧豆瓣条目 ID</td></tr>
+        <tr><td class="mono">created_at</td><td class="mono">TEXT</td><td>记录时间</td></tr>
+      </table>
+      <div class="tbl-foot"><div><b>生命周期</b>换源写入；换回来源、手动新增或清空本地配置时移除</div></div>
+    </div>
+
+    <div class="tbl-card">
+      <div class="tbl-head"><span class="tbl-name">purged_records</span><span class="tbl-purpose">彻底删除墓碑表（5 列）</span></div>
+      <table>
+        <tr><th style="width:140px">字段</th><th style="width:120px">类型</th><th>说明</th></tr>
+        <tr class="pk"><td class="mono">media_type<span class="pk-tag">PK</span></td><td class="mono">TEXT</td><td><code>movie</code> / <code>book</code></td></tr>
+        <tr class="pk"><td class="mono">subject_id<span class="pk-tag">PK</span></td><td class="mono">TEXT</td><td>已彻底删除的豆瓣条目 ID</td></tr>
+        <tr class="pk"><td class="mono">status<span class="pk-tag">PK</span></td><td class="mono">TEXT</td><td><code>done</code> / <code>wish</code>，默认 <code>'done'</code></td></tr>
+        <tr><td class="mono">title</td><td class="mono">TEXT</td><td>作品标题快照（供展示与排查）</td></tr>
+        <tr><td class="mono">purged_at</td><td class="mono">TEXT</td><td>彻底删除时间</td></tr>
+      </table>
+      <div class="tbl-foot"><div><b>跨端传播</b>随云快照（配合 <code>snapshot_marks_version='1'</code>）与 Excel 备份同步</div></div>
+    </div>
+
+    <!-- Group 5: 本地书库与 Kindle -->
+    <div class="group-h"><span class="dot-badge" style="background:#f85149"></span><span>本地书库与 Kindle · 本机隔离</span><span class="group-count">3 张</span></div>
+    <div class="group-desc">均属于 <code>LOCAL_ONLY_TABLES</code>：包含当前设备的本地文件路径与 USB/SMTP 传输记录，不上传云快照，云恢复时自动保留本机数据。</div>
+
+    <div class="tbl-card" style="grid-column:1/-1">
+      <div class="tbl-head"><span class="tbl-name">local_books<span class="local-tag">LOCAL ONLY</span></span><span class="tbl-purpose">本地电子书库（20 列）</span></div>
+      <table>
+        <tr><th style="width:180px">字段</th><th style="width:130px">类型</th><th style="width:110px">默认值</th><th>说明</th></tr>
+        <tr class="pk"><td class="mono">id<span class="pk-tag">PK</span></td><td class="mono">INTEGER</td><td class="mono">AUTOINCREMENT</td><td>自增主键</td></tr>
+        <tr><td class="mono">title / authors</td><td class="mono">TEXT NOT NULL</td><td class="mono">- / ''</td><td>书名与作者（从 EPUB/PDF/Calibre 元数据或文件名解析）</td></tr>
+        <tr><td class="mono">format</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>文件格式（<code>epub</code> / <code>azw3</code> / <code>mobi</code> / <code>pdf</code> / <code>txt</code> / <code>kfx</code> 等）</td></tr>
+        <tr><td class="mono">path</td><td class="mono">TEXT NOT NULL</td><td class="mono">-</td><td>电子书本地文件路径</td></tr>
+        <tr><td class="mono">size</td><td class="mono">INTEGER NOT NULL</td><td class="mono">0</td><td>文件字节数</td></tr>
+        <tr><td class="mono">sha256</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>文件 SHA-256 哈希，用于重复导入去重</td></tr>
+        <tr><td class="mono">cover_path</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>封面图路径（通常位于 <code>cache/book_covers/</code>；彻底删除前按引用计数检查含回收站的全部记录）</td></tr>
+        <tr><td class="mono">publisher / language</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>出版社与语言</td></tr>
+        <tr><td class="mono">description</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>内容简介（支持 Calibre HTML 反转义清洗）</td></tr>
+        <tr><td class="mono">series / tags</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>丛书系列与标签</td></tr>
+        <tr><td class="mono">record_id</td><td class="mono">INTEGER NOT NULL</td><td class="mono">0</td><td>可选关联的 <code>records.id</code>（逻辑关联，0 表示未关联）</td></tr>
+        <tr><td class="mono">managed</td><td class="mono">INTEGER NOT NULL</td><td class="mono">0</td><td>1 表示已托管复制到 <code>data/books/</code>；彻底删除时还必须通过托管目录路径越界校验才会删盘</td></tr>
+        <tr><td class="mono">optimized_path</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>面向 Kindle 转换后的优化文件路径（<code>data/books/optimized/</code>）</td></tr>
+        <tr><td class="mono">optimized_preset</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>生成优化文件时使用的 Kindle 机型预设</td></tr>
+        <tr><td class="mono">created_at / updated_at</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>导入时间与最近更新时间</td></tr>
+        <tr><td class="mono">deleted_at</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>软删除时间；非空表示在回收站中</td></tr>
+      </table>
+      <div class="tbl-foot">
+        <div><b>索引</b><code>idx_local_books_deleted(deleted_at)</code> · <code>idx_local_books_sha(sha256)</code> · <code>idx_local_books_path(path)</code></div>
+      </div>
+    </div>
+
+    <div class="tbl-card">
+      <div class="tbl-head"><span class="tbl-name">kindle_transfers<span class="local-tag">LOCAL ONLY</span></span><span class="tbl-purpose">Kindle 传输日志（9 列）</span></div>
+      <table>
+        <tr><th style="width:140px">字段</th><th style="width:120px">类型</th><th>说明</th></tr>
+        <tr class="pk"><td class="mono">id<span class="pk-tag">PK</span></td><td class="mono">INTEGER</td><td>自增主键</td></tr>
+        <tr><td class="mono">book_id</td><td class="mono">INTEGER</td><td>对应的 <code>local_books.id</code>（逻辑关联）</td></tr>
+        <tr><td class="mono">device_name</td><td class="mono">TEXT</td><td>目标 Kindle 设备名或邮件通道标识</td></tr>
+        <tr><td class="mono">device_root</td><td class="mono">TEXT</td><td>设备挂载根目录</td></tr>
+        <tr><td class="mono">target_path</td><td class="mono">TEXT</td><td>写入设备的目标文件路径或收件地址</td></tr>
+        <tr><td class="mono">status</td><td class="mono">TEXT</td><td>传输状态（成功 / 失败等）</td></tr>
+        <tr><td class="mono">error</td><td class="mono">TEXT</td><td>失败原因文本</td></tr>
+        <tr><td class="mono">created_at / finished_at</td><td class="mono">TEXT</td><td>开始与完成时间</td></tr>
+      </table>
+      <div class="tbl-foot"><div><b>索引</b><code>idx_kindle_transfers_book(book_id, id DESC)</code></div></div>
+    </div>
+
+    <div class="tbl-card">
+      <div class="tbl-head"><span class="tbl-name">kindle_clippings<span class="local-tag">LOCAL ONLY</span></span><span class="tbl-purpose">Kindle 标注笔记（10 列）</span></div>
+      <table>
+        <tr><th style="width:140px">字段</th><th style="width:120px">类型</th><th>说明</th></tr>
+        <tr class="pk"><td class="mono">id<span class="pk-tag">PK</span></td><td class="mono">INTEGER</td><td>自增主键</td></tr>
+        <tr><td class="mono">fingerprint<span class="id-tag">UQ</span></td><td class="mono">TEXT UNIQUE</td><td>按书名/类型/位置/正文生成的去重指纹，重复导入自动幂等忽略</td></tr>
+        <tr><td class="mono">title / authors</td><td class="mono">TEXT</td><td>书名与作者（支持嵌套括号解析，如 <code>加西亚·马尔克斯 (范晔 译)</code>）</td></tr>
+        <tr><td class="mono">kind</td><td class="mono">TEXT</td><td>条目类型：<code>highlight</code>（标注）/ <code>note</code>（笔记）/ <code>bookmark</code>（书签）</td></tr>
+        <tr><td class="mono">page / location</td><td class="mono">TEXT</td><td>页码与 Kindle 位置区间（如 <code>123-125</code>）</td></tr>
+        <tr><td class="mono">added_at</td><td class="mono">TEXT</td><td>Kindle 记录的添加时间原文（兼容中英文格式）</td></tr>
+        <tr><td class="mono">content</td><td class="mono">TEXT</td><td>摘录或笔记正文（书签为空串）</td></tr>
+        <tr><td class="mono">imported_at</td><td class="mono">TEXT</td><td>导入本地库的时间</td></tr>
+      </table>
+      <div class="tbl-foot">
+        <div><b>唯一约束</b><code>UNIQUE(fingerprint)</code></div>
+        <div><b>索引</b><code>idx_kindle_clippings_title(title)</code> · <code>idx_kindle_clippings_kind(kind)</code></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ======================== TAB 2: 索引与表关系 ======================== -->
+<div class="panel" id="p2">
+  <h2>显式索引（12 个）</h2>
+  <div class="card">
+    <table>
+      <tr><th style="width:270px">索引名</th><th style="width:150px">所属表</th><th style="width:270px">索引列</th><th>服务场景</th></tr>
+      <tr><td class="mono">idx_records_type_date</td><td class="mono">records</td><td class="mono">(media_type, effective_date DESC)</td><td>按媒体类型 + 生效日期倒序浏览与导出报告</td></tr>
+      <tr><td class="mono">idx_records_type_status_date</td><td class="mono">records</td><td class="mono">(media_type, status, effective_date DESC)</td><td>区分「已看/已读」与「想看/想读」的时间线筛选</td></tr>
+      <tr><td class="mono">idx_doulist_items_list</td><td class="mono">doulist_items</td><td class="mono">(doulist_id, position)</td><td>按豆列内排序加载片单 / 书单明细</td></tr>
+      <tr><td class="mono">idx_plan_items_type_position</td><td class="mono">plan_items</td><td class="mono">(media_type, position)</td><td>按媒体类型拉取全部计划条目</td></tr>
+      <tr><td class="mono">idx_plan_items_folder_position</td><td class="mono">plan_items</td><td class="mono">(folder_id, position)</td><td>按计划文件夹与拖拽顺序展示条目</td></tr>
+      <tr><td class="mono">idx_plan_folders_type_position</td><td class="mono">plan_folders</td><td class="mono">(media_type, position)</td><td>按影视/书籍加载计划文件夹顺序</td></tr>
+      <tr><td class="mono">idx_local_books_deleted</td><td class="mono">local_books</td><td class="mono">(deleted_at)</td><td>快速区分活跃电子书库与回收站条目</td></tr>
+      <tr><td class="mono">idx_local_books_sha</td><td class="mono">local_books</td><td class="mono">(sha256)</td><td>导入电子书时按内容哈希秒级查重</td></tr>
+      <tr><td class="mono">idx_local_books_path</td><td class="mono">local_books</td><td class="mono">(path)</td><td>按本地路径反查电子书记录</td></tr>
+      <tr><td class="mono">idx_kindle_transfers_book</td><td class="mono">kindle_transfers</td><td class="mono">(book_id, id DESC)</td><td>按书查最近一次推送记录与传输历史</td></tr>
+      <tr><td class="mono">idx_kindle_clippings_title</td><td class="mono">kindle_clippings</td><td class="mono">(title)</td><td>详情页统计某本书的标注数量与筛选标注</td></tr>
+      <tr><td class="mono">idx_kindle_clippings_kind</td><td class="mono">kindle_clippings</td><td class="mono">(kind)</td><td>按标注 / 笔记 / 书签类型筛选</td></tr>
+    </table>
+    <div class="note"><b>无 SQLite 触发器</b>：本项目不使用数据库触发器维护修订号或同步队列；变更感知由云同步层按业务表逐行计算的 SHA-256 逻辑指纹 <code>state_id</code> 统一完成。另含各表 <code>PRIMARY KEY</code> / <code>UNIQUE</code> 自动生成的隐式唯一索引。</div>
+  </div>
+
+  <h2>表关系与迁移机制</h2>
+  <div class="tbl-grid">
+    <div class="rel-card">
+      <div class="rel-title">doulists 1 → N doulist_items</div>
+      <div class="rel-body">全库唯一带物理外键的关系：<code>doulist_items.doulist_id REFERENCES doulists(id) ON DELETE CASCADE</code>。软删除仅写 <code>doulists.deleted_at</code>，彻底删除时由上层事务清理并保持条目一致。</div>
+    </div>
+
+    <div class="rel-card">
+      <div class="rel-title">plan_folders 1 → N plan_items</div>
+      <div class="rel-body">通过 <code>plan_items.folder_id</code> 逻辑关联 <code>plan_folders.id</code>（旧版无文件夹结构的 <code>plan_items</code> 会在 <code>PLAN_MIGRATE</code> 中自动归入「默认计划」文件夹）。</div>
+    </div>
+
+    <div class="rel-card">
+      <div class="rel-title">records ↔ book_words / book_meta / movie_meta</div>
+      <div class="rel-body">三张元数据表均以 <code>subject_id</code> 为主键，按作品维度与 <code>records</code>、<code>doulist_items</code> 逻辑关联；<code>pages_manual=1</code> / <code>duration_manual=1</code> 保护人工修正值不被自动补全覆盖。</div>
+    </div>
+
+    <div class="rel-card">
+      <div class="rel-title">records ↔ ignored_subjects / purged_records</div>
+      <div class="rel-body">两张抑制表按 <code>(media_type, subject_id[, status])</code> 拦截豆瓣同步与 Excel 导入，避免换源前的旧条目重复出现或回收站彻底删除的条目复活。</div>
+    </div>
+
+    <div class="rel-card">
+      <div class="rel-title">local_books ↔ records / kindle_transfers / kindle_clippings</div>
+      <div class="rel-body"><code>local_books.record_id</code> 可选逻辑关联 <code>records.id</code>；<code>kindle_transfers.book_id</code> 关联 <code>local_books.id</code>；<code>kindle_clippings</code> 按标准化书名与本地书籍聚合展示。三张本机表与云同步完全解耦。</div>
+    </div>
+
+    <div class="rel-card">
+      <div class="rel-title">Database._init_schema() 渐进式迁移</div>
+      <div class="rel-body">启动或云恢复后自动执行：先 <code>CREATE TABLE IF NOT EXISTS</code>，再按 <code>PRAGMA table_info</code> 补齐历史版本缺失列（如 <code>records.status</code> / <code>rating_overridden</code> / <code>doulist_items.duration_minutes</code> 等），保证旧版与 iOS 快照可直接升级加载。</div>
+    </div>
+  </div>
+</div>
+
+<!-- ======================== TAB 3: 云同步与辅助文件 ======================== -->
+<div class="panel" id="p3">
+  <h2>云同步目录结构</h2>
+  <p class="muted">不依赖云 SDK、无需应用内登录；自动探测 iCloud 云盘 &gt; OneDrive &gt; Dropbox，也支持手动指定或 <code>SHUYINGJILU_SYNC_DIR</code> 覆盖。详见 <code>docs/云同步与备份协议.md</code>。</p>
+  <pre>&lt;同步根目录&gt;/书影记录/
+├── douban_trace_20261212_213005_c3d4_auto.db          # SQLite 一致性快照（每台设备自动保留 3 份）
+├── douban_trace_20261212_213005_c3d4_auto.db.ios.json # iOS v1.3 侧车（自定义封面 base64 / 豆列与计划扩展字段）
+├── douban_trace_20261211_091027_ece5_manual.db        # 手动快照（每台设备手动保留 2 份）
+├── .douban_trace_...db.icloud                         # iCloud 未下载占位（参与保留计数，恢复前提示先下载）
+├── latest.json                                        # 最新快照清单（设备/版本/各表计数/SHA-256）
+└── devices.json                                       # 设备标记（sha1(hostname)[:4]）到可读名称的映射</pre>
+
+  <div class="two">
+    <div class="card">
+      <h3>快照生成与恢复机制</h3>
+      <ul class="small" style="margin:6px 0 0 18px; line-height:1.8;">
+        <li><b>无变更跳过</b>：对参与同步的业务表逐行计算 SHA-256 指纹 <code>state_id</code>（前 16 位），未变化且云端快照（含 <code>.icloud</code> 占位）仍存在时跳过备份。</li>
+        <li><b>一致性写出</b>：经 SQLite Online Backup API 写到 <code>.&lt;name&gt;.part</code>，清理本机表与本机设置键、写入 <code>snapshot_marks_version='1'</code>，计算 SHA-256 后原子改名落盘。</li>
+        <li><b>恢复校验</b>：验证文件已落地、<code>PRAGMA integrity_check == ok</code>、核心四表存在、清单 <code>sha256</code> 一致。</li>
+        <li><b>恢复安全网</b>：覆盖前备份主库到 <code>data/backups/</code>（保留 5 份）；覆盖后重新迁移 Schema、回填本机专属表与本机设置、应用侧车、并从恢复前备份补回本机已有封面路径。</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3>iOS v1.3 侧车与跨端兼容</h3>
+      <ul class="small" style="margin:6px 0 0 18px; line-height:1.8;">
+        <li><b>自定义封面</b>：<code>manual_*</code> 等豆瓣无法重新抓取的封面以 base64 写入侧车 <code>records[].coverData</code>（单张上限 4 MB），恢复时写回 <code>cache/covers/</code>。</li>
+        <li><b>零联网补全</b>：恢复时优先吸收侧车里的 <code>coverURL</code>、<code>pages</code>、<code>durationMinutes</code>、<code>doulistItems</code>、<code>planItems</code>（仅补空值、不覆盖人工修正）。</li>
+        <li><b>探索空间同步</b>：快照同时输出桌面 <code>explore_sites</code> 与 iOS 格式 <code>ios_explore_sites</code>，两端互通。</li>
+        <li><b>旧快照保守策略</b>：无 <code>snapshot_marks_version</code> 且两张抑制表为空的旧 iOS 快照，恢复时保留本机 <code>ignored_subjects</code> / <code>purged_records</code>。</li>
+      </ul>
+    </div>
+  </div>
+
+  <h2>本机隔离白名单（<code>app/cloud_sync.py</code>）</h2>
+  <div class="card">
+    <table>
+      <tr><th style="width:210px">隔离集合</th><th style="width:120px">规模</th><th>内容与行为</th></tr>
+      <tr>
+        <td class="mono">LOCAL_ONLY_TABLES</td>
+        <td>3 张表</td>
+        <td><code>local_books</code>、<code>kindle_transfers</code>、<code>kindle_clippings</code>。不计入 <code>state_id</code>；写出云快照前清空；云恢复后由 <code>_restore_local_only_tables()</code> 从恢复前备份逐表复原。</td>
+      </tr>
+      <tr>
+        <td class="mono">LOCAL_SETTING_KEYS</td>
+        <td>22 个键</td>
+        <td>写出快照前从快照 <code>settings</code> 中删除，不上传：<br>
+        <code>douban_cookie</code>、<code>book_library_dir</code>、<code>cloud_sync_dir</code>、<code>cloud_sync_last_state</code>、<code>cloud_sync_last_time</code>、<code>cloud_sync_last_snapshot</code>、<code>cloud_sync_auto_backup</code>、<code>cloud_sync_auto_sync</code>、<code>sync_mode</code>、<code>theme</code>、<code>report_theme</code>、<code>display_avatar</code>、<code>kindle_preset</code>、<code>kindle_auto_optimize_import</code>、<code>kindle_auto_send_missing</code>、<code>kindle_smtp_host</code>、<code>kindle_smtp_port</code>、<code>kindle_smtp_user</code>、<code>kindle_smtp_sender</code>、<code>kindle_smtp_receiver</code>、<code>kindle_smtp_ssl</code>、<code>kindle_smtp_password_dpapi</code></td>
+      </tr>
+      <tr>
+        <td class="mono">PRESERVE_ON_RESTORE</td>
+        <td>17 个键</td>
+        <td>云恢复前读取本机值并在覆盖后写回（排除 <code>cloud_sync_last_*</code> 与自动开关簿记，保留 Cookie、书库目录、同步目录、主题、头像与全部 Kindle/自动规则/SMTP 本机配置）。</td>
+      </tr>
+      <tr>
+        <td class="mono">COUNT_TABLES</td>
+        <td>10 张表</td>
+        <td><code>latest.json</code> 统计行数的业务表：<code>records</code>（另拆 <code>records_movie</code> / <code>records_book</code>）、<code>doulists</code>、<code>doulist_items</code>、<code>plan_folders</code>、<code>plan_items</code>、<code>book_words</code>、<code>book_meta</code>、<code>movie_meta</code>、<code>ignored_subjects</code>、<code>purged_records</code>。</td>
+      </tr>
+    </table>
+  </div>
+
+  <h2>本机辅助缓存与凭据</h2>
+  <div class="card">
+    <table>
+      <tr><th style="width:260px">文件 / 存储位置</th><th>作用</th></tr>
+      <tr><td class="mono">cache/book_meta.json<br>cache/movie_meta.json<br>cache/book_words.json</td><td>快速读取的本地 JSON 元数据缓存；手动备份或修改时与 SQLite <code>book_meta</code> / <code>movie_meta</code> / <code>book_words</code> 保持同步</td></tr>
+      <tr><td class="mono">cache/covers/<br>cache/book_covers/<br>cache/profile/</td><td>豆瓣作品封面、本地电子书封面缩略图、个人头像；电子书封面统一转为 JPEG/PNG 并处理调色板透明通道</td></tr>
+      <tr><td class="mono">macOS Keychain<br>Windows DPAPI</td><td><code>app/kindle/secrets.py</code> 封装：macOS 经 <code>security -i</code>（stdin 传 hex，避免密码出现在进程参数 argv）；Windows 调 <code>crypt32.CryptProtectData</code> 加密为 base64 存入 <code>settings.kindle_smtp_password_dpapi</code></td></tr>
+    </table>
+  </div>
+</div>
+
+<!-- ======================== TAB 4: 数据约定 ======================== -->
+<div class="panel" id="p4">
+  <h2>关键数据约定</h2>
+  <div class="kv">
+    <div>多状态唯一键</div>
+    <div><code>records</code> 以 <code>(media_type, subject_id, status)</code> 为业务唯一键，同一部作品可以同时拥有 <code>done</code> 与 <code>wish</code> 两条记录；年度/月度报告仅统计 <code>status = 'done'</code> 且 <code>deleted_at = ''</code> 的活跃记录。</div>
+
+    <div>本地优先与覆盖标记</div>
+    <div>新同步写入时 <code>effective_date = marked_date</code>。用户一旦手动修改日期、评分或短评，会分别置位 <code>date_overridden</code> / <code>rating_overridden</code> / <code>comment_overridden = 1</code>；后续豆瓣全量同步不会覆盖被锁定的字段，增量同步不改写已有记录。</div>
+
+    <div>软删除与双抑制表</div>
+    <div>记录、豆列、计划文件夹、计划条目与本地电子书均先写入 <code>deleted_at</code> 进入回收站。<code>records.deleted_by = 'sync'</code> 表示豆瓣端移除（作品重新出现时自动恢复）；回收站「彻底删除」写 <code>purged_records</code> 墓碑，换源旧条目写 <code>ignored_subjects</code>。</div>
+
+    <div>跨端时间格式</div>
+    <div>桌面端写入带本地时区的 ISO-8601（如 <code>2026-12-12T20:30:00+08:00</code>），iOS 端写入 <code>yyyy-MM-dd HH:mm:ss</code>；<code>app/db.py</code> 的 <code>parse_time_text()</code> 与 <code>is_newer_or_unknown()</code> 同时兼容两种格式。</div>
+
+    <div>托管文件与路径安全</div>
+    <div>彻底删除 <code>local_books</code> 时，即便 <code>managed = 1</code>，也必须校验目标路径严格位于 <code>data/books/</code> 或 <code>data/books/optimized/</code> 内才允许删除磁盘文件；共享封面按全库（含回收站）引用计数检查，归零才清理。USB 拷贝与 Calibre 封面读取同样强制路径边界检查，阻断 <code>..</code> 越界。</div>
+
+    <div>Kindle 标注与去重</div>
+    <div><code>My Clippings.txt</code> 解析支持 UTF-8 BOM、中文/英文模板与书名末尾嵌套括号作者（如 <code>书名 (作者 (译者))</code>）；入库通过 <code>fingerprint UNIQUE</code> 幂等去重。设备书籍扫描自动跳过 <code>.sdr</code> 侧车目录，且空标准化标题键不会参与模糊匹配。</div>
+
+    <div>凭据与敏感信息</div>
+    <div>豆瓣登录 Cookie 仅存于本机 <code>settings.douban_cookie</code> 且被 <code>LOCAL_SETTING_KEYS</code> 排除出云快照；Kindle SMTP 密码在 macOS 存系统 Keychain（不落库、不进 argv）、在 Windows 经 DPAPI 加密后存本机库且不上云。</div>
+
+    <div>运行目录与便携覆盖</div>
+    <div>源码态根目录为仓库路径；冻结打包态自动切换到系统用户数据目录（macOS <code>~/Library/Application Support/书影记录</code>、Windows <code>%APPDATA%\书影记录</code>）；环境变量 <code>SHUYINGJILU_HOME</code> 与 <code>SHUYINGJILU_SYNC_DIR</code> 可分别覆盖数据根与同步目录。</div>
+  </div>
+</div>
+
+<!-- ======================== TAB 5: 问题与测试 ======================== -->
+<div class="panel" id="p5">
+  <h2>自动化单元测试概览</h2>
+  <div class="stat-row">
+    <div class="stat"><b>1</b><span>unittest 测试文件</span></div>
+    <div class="stat"><b>9</b><span>自动化测试用例</span></div>
+    <div class="stat"><b>0</b><span>额外测试框架依赖</span></div>
+    <div class="stat"><b>CI</b><span>已接入编译与单测</span></div>
+  </div>
+
+  <div class="card">
+    <p class="small muted" style="margin-top:0">使用 Python 标准库 <code>unittest</code> + <code>tempfile.TemporaryDirectory</code> 隔离运行，不污染本机数据库或书库目录：</p>
+    <pre>.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -m compileall -q app main.py packaging tools tests</pre>
+  </div>
+
+  <h2>已沉淀的问题场景与回归用例（9 项）</h2>
+  <div class="tbl-grid">
+    <!-- Group A: Kindle 标注与 EPUB 解析 -->
+    <div class="group-h"><span class="dot-badge" style="background:#58a6ff"></span><span>Kindle 标注与 EPUB 解析</span><span class="group-count">3 项</span></div>
+    <div class="group-desc">真实电子书与 Kindle 导出文件格式多变，解析器需在缺省元数据、中英文混排与嵌套 DOM 下保持稳定无重复。</div>
+
+    <div class="rel-card issue-card">
+      <div class="rel-title">My Clippings.txt 中英文与嵌套括号解析</div>
+      <div class="rel-body">同时兼容中文与英文 Kindle 标注/笔记/书签头，并正确拆分作者字段中嵌套括号（如译者注）。</div>
+      <div class="case-detail">
+        <p><b>遇到场景</b>：<code>百年孤独 (加西亚·马尔克斯 (范晔 译))</code> 含嵌套括号，以及中文「标注 / 笔记 / 书签」与英文 <code>Your Highlight on page 42 | Location 500-510</code> 混合出现在带 UTF-8 BOM 的同一文件里。</p>
+        <p><b>要解决的问题</b>：反向匹配最外层括号避免把作者截断；准确识别 <code>highlight</code> / <code>note</code> / <code>bookmark</code>、页码、位置区间与添加时间，书签正文保持空串。</p>
+      </div>
+      <span class="status auto">unittest · test_clippings_chinese_and_english_and_nested_parens</span>
+      <span class="test-time">tests/test_kindle.py</span>
+    </div>
+
+    <div class="rel-card issue-card">
+      <div class="rel-title">缺少 metadata 节点的最小 EPUB 容错</div>
+      <div class="rel-body">非标准 EPUB 的 <code>content.opf</code> 不包含 <code>&lt;metadata&gt;</code> 时不再抛出空引用异常。</div>
+      <div class="case-detail">
+        <p><b>遇到场景</b>：手工打包或转换工具生成的精简 EPUB 只有 <code>&lt;package&gt;&lt;manifest/&gt;&lt;/package&gt;</code>，不含 <code>&lt;metadata&gt;</code> 节点。</p>
+        <p><b>要解决的问题</b>：<code>_epub_metadata()</code> 安全返回空字典 <code>{}</code> 与 <code>cover_data = None</code>，导入流程可退回到文件名解析而不中断整批导入。</p>
+      </div>
+      <span class="status auto">unittest · test_epub_without_metadata_does_not_crash</span>
+      <span class="test-time">tests/test_kindle.py</span>
+    </div>
+
+    <div class="rel-card issue-card">
+      <div class="rel-title">EPUB 预览跳过嵌套段落重复渲染</div>
+      <div class="rel-body">过滤 <code>&lt;blockquote&gt;&lt;p&gt;...&lt;/p&gt;&lt;/blockquote&gt;</code> 与 <code>&lt;li&gt;&lt;p&gt;...&lt;/p&gt;&lt;/li&gt;</code> 中的嵌套 <code>&lt;p&gt;</code>，避免预览文本出现双份重复。</div>
+      <div class="case-detail">
+        <p><b>遇到场景</b>：EPUB 章节 XHTML 中引用块或列表项内部嵌套了 <code>&lt;p&gt;</code> 标签，按块级标签扁平遍历会把同一段文字输出两次。</p>
+        <p><b>要解决的问题</b>：<code>_epub_body()</code> 跳过外层块容器内的嵌套 <code>&lt;p&gt;</code>，确保「引用内容」「列表项」「正文段落」各精确出现 1 次。</p>
+      </div>
+      <span class="status auto">unittest · test_preview_epub_skips_nested_p_in_blockquote</span>
+      <span class="test-time">tests/test_kindle.py</span>
+    </div>
+
+    <!-- Group B: 本地书库安全与封面处理 -->
+    <div class="group-h"><span class="dot-badge" style="background:#f85149"></span><span>本地书库安全与封面处理</span><span class="group-count">2 项</span></div>
+    <div class="group-desc">删除文件必须严守托管目录边界，并正确统计含回收站在内的封面引用计数；封面保存兼容各类 Pillow 图像模式。</div>
+
+    <div class="rel-card issue-card">
+      <div class="rel-title">彻底删除共用封面保护与外部路径拦截</div>
+      <div class="rel-body">清理书库条目时检查含回收站在内的全库封面引用，且绝不删除托管目录之外的用户原始文件。</div>
+      <div class="case-detail">
+        <p><b>遇到场景</b>：书 A 与书 B 共用同一张封面且都在回收站中，先彻底删除 A 再彻底删除 B；另有一条异常记录虽标 <code>managed=1</code> 但 <code>path</code> 指向托管目录外的外部文件。</p>
+        <p><b>要解决的问题</b>：彻底删除 A 时保留共用封面（B 仍引用），直到 B 也被彻底删除后才清理封面；托管目录之外的外部文件绝不会被误删。</p>
+      </div>
+      <span class="status auto">unittest · test_purge_book_keeps_shared_cover_in_recycle_and_guards_outside_files</span>
+      <span class="test-time">tests/test_kindle.py</span>
+    </div>
+
+    <div class="rel-card issue-card">
+      <div class="rel-title">调色板透明 PNG 封面保存</div>
+      <div class="rel-body">索引色（<code>P</code> 模式）带透明通道的 PNG 封面转为 RGB/RGBA 后正常落盘，不再触发 JPEG 保存报错。</div>
+      <div class="case-detail">
+        <p><b>遇到场景</b>：从电子书或用户本地选取的封面为调色板模式（<code>mode='P'</code>）且带 <code>transparency</code> 元数据，直接转存 JPEG 会失败或产生黑底。</p>
+        <p><b>要解决的问题</b>：<code>LocalLibrary.save_cover_image()</code> 正确归一化图像模式并成功保存封面文件。</p>
+      </div>
+      <span class="status auto">unittest · test_save_cover_image_handles_palette_transparency</span>
+      <span class="test-time">tests/test_kindle.py</span>
+    </div>
+
+    <!-- Group C: Calibre 导入与设备传输安全 -->
+    <div class="group-h"><span class="dot-badge" style="background:#e3b341"></span><span>Calibre 导入与设备传输安全</span><span class="group-count">3 项</span></div>
+    <div class="group-desc">覆盖外部 Calibre 数据库读取、USB 写入路径安全、以及 Kindle 设备目录扫描的边界条件。</div>
+
+    <div class="rel-card issue-card">
+      <div class="rel-title">Calibre 特殊路径、未知作者匹配与越界拦截</div>
+      <div class="rel-body">只读 URI 打开含 <code>#</code> / <code>%20</code> 的 Calibre 路径，反转义 HTML 简介，阻断 <code>..</code> 封面越界，并允许「未知作者」按书名匹配。</div>
+      <div class="case-detail">
+        <p><b>遇到场景</b>：Calibre 目录名含 <code>C# Books %20</code>；<code>comments</code> 含 <code>&lt;p&gt;Tom &amp;amp; Jerry&lt;/p&gt;</code>；异常记录 <code>path='..'</code> 企图指向库外封面；本地书作者为「未知作者」。</p>
+        <p><b>要解决的问题</b>：路径经 URI 编码安全只读打开；简介清洗为 <code>Tom &amp; Jerry</code>；越界封面返回空串；<code>find_local_matches()</code> 将本地「未知作者」书正确匹配到 Calibre 条目。</p>
+      </div>
+      <span class="status auto">unittest · test_calibre_metadata_special_path_unknown_author_and_traversal</span>
+      <span class="test-time">tests/test_kindle.py</span>
+    </div>
+
+    <div class="rel-card issue-card">
+      <div class="rel-title">安全文件名与传输路径穿越防护</div>
+      <div class="rel-body">清理非法文件名与缩略图标识符，并在 USB 拷贝到 Kindle <code>documents/</code> 前拒绝 <code>../</code> 路径穿越。</div>
+      <div class="case-detail">
+        <p><b>遇到场景</b>：文件扩展名为空时拼接后缀；缩略图标识含 <code>isbn:12345</code> 非法字符；拷贝目标名传入 <code>../escape.mobi</code>。</p>
+        <p><b>要解决的问题</b>：<code>safe_file_name()</code> 正确输出 <code>Test_1</code>；<code>_safe_identifier()</code> 拦截含冒号标识；<code>copy_to_device()</code> 对越界目标抛 <code>TransferError</code>，合法文件名正常写入并内容一致。</p>
+      </div>
+      <span class="status auto">unittest · test_safe_file_name_and_transfer_path_guard</span>
+      <span class="test-time">tests/test_kindle.py</span>
+    </div>
+
+    <div class="rel-card issue-card">
+      <div class="rel-title">设备扫描跳过 .sdr 与空标题键防误匹配</div>
+      <div class="rel-body">扫描 Kindle <code>documents/</code> 时剪枝跳过 <code>.sdr</code> 辅助目录，且标点清洗为空的书名不会互相误判为「已在设备上」。</div>
+      <div class="case-detail">
+        <p><b>遇到场景</b>：Kindle 目录下存在 <code>Sample.sdr/inside.txt</code> 伴随文件；设备上有 <code>---.txt</code> 而本地书库有 <code>...</code>，两者标准化后标题键均为空串。</p>
+        <p><b>要解决的问题</b>：<code>scan_device_books()</code> 只返回真实书籍 <code>RealBook.azw3</code>；<code>find_missing_groups()</code> 忽略空标题键，不再把本地书误判为已同步。</p>
+      </div>
+      <span class="status auto">unittest · test_device_books_prunes_sdr_and_ignores_empty_title_key</span>
+      <span class="test-time">tests/test_kindle.py</span>
+    </div>
+
+    <!-- Group D: 云同步本机隔离 -->
+    <div class="group-h"><span class="dot-badge" style="background:#2ea043"></span><span>云同步本机隔离</span><span class="group-count">1 项</span></div>
+    <div class="group-desc">确保新增本地书库 / Kindle 标注不触发无意义的云快照上传，且从云端恢复快照时不会冲掉本机书库数据。</div>
+
+    <div class="rel-card issue-card" style="grid-column:1/-1">
+      <div class="rel-title">本机专属表不上云且恢复后自动复原</div>
+      <div class="rel-body">向 <code>local_books</code> 与 <code>kindle_clippings</code> 写入数据不改变云同步指纹 <code>state_id</code>；模拟云恢复覆盖主库后，<code>_restore_local_only_tables()</code> 完整还原全部本机表。</div>
+      <div class="case-detail">
+        <p><b>遇到场景</b>：用户新增本地电子书与 Kindle 标注后检查云同步状态，随后执行一次云端快照恢复（云端快照中的 3 张本机表为空）。</p>
+        <p><b>要解决的问题</b>：写入前后的 <code>state_id(db.path)</code> 必须严格相等；恢复时从恢复前备份把 <code>local_books</code>、<code>kindle_transfers</code>、<code>kindle_clippings</code> 全部写回，恢复后本地书与标注条数均保持不变。</p>
+      </div>
+      <span class="status auto">unittest · test_cloud_sync_local_only_isolation_and_restore</span>
+      <span class="test-time">tests/test_kindle.py</span>
+    </div>
+  </div>
+
+  <div class="note safe"><b>当前覆盖与边界</b>：<code>tests/test_kindle.py</code> 共 <b>9 个自动化用例</b>（标准库 <code>unittest</code>，无需 GUI / 网络）。涉及真实硬件或操作系统特性的场景——如 Kindle USB 挂载与弹出、macOS Keychain / Windows DPAPI 凭据读写、SMTP 外网投递、PySide6 窗口交互与安装包构建——由手工验证与 GitHub Actions 构建流水线补充覆盖。</div>
+</div>
+</div>
+
+<script>
+function show(index) {
+  var tabs = document.querySelectorAll('.tabs button');
+  var panels = document.querySelectorAll('.panel');
+  for (var i = 0; i < tabs.length; i += 1) {
+    tabs[i].classList.toggle('active', i === index);
+    panels[i].classList.toggle('active', i === index);
+  }
+}
+</script>
+</body>
+</html>

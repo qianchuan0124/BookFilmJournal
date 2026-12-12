@@ -129,3 +129,64 @@ def style_dialog_inputs(root) -> None:
         input_style(edit, 'LineEdit')
     for edit in root.findChildren(TextEdit):
         input_style(edit, 'TextEdit')
+
+
+def apply_dialog_theme(dialog, table=None) -> None:
+    """为原生 QDialog 与内嵌 QTableWidget 应用深/浅双主题样式，避免跨主题白底白字。"""
+    from PySide6.QtGui import QColor, QPalette
+
+    dark = isDarkTheme()
+    if dark:
+        dlg_bg = '#202020'
+        card_bg = '#2a2a2a'
+        text_color = '#e8eaed'
+        header_bg = '#303030'
+        header_fg = '#8d95a5'
+        border = 'rgba(255,255,255,0.08)'
+        row_sep = 'rgba(255,255,255,0.05)'
+        hover_bg = '#343434'
+        sel_bg = '#3c3528'
+        sel_fg = '#f8fafc'
+        scroll_handle = 'rgba(255,255,255,0.18)'
+        scroll_hover = 'rgba(255,255,255,0.32)'
+    else:
+        dlg_bg = '#f3f6fa'
+        card_bg = '#ffffff'
+        text_color = '#1f2937'
+        header_bg = '#eef2f7'
+        header_fg = '#5f6b7a'
+        border = 'rgba(15,23,42,0.10)'
+        row_sep = 'rgba(15,23,42,0.06)'
+        hover_bg = '#f5f7fa'
+        sel_bg = '#f6eedc'
+        sel_fg = '#111827'
+        scroll_handle = 'rgba(15,23,42,0.18)'
+        scroll_hover = 'rgba(15,23,42,0.32)'
+
+    dialog.setStyleSheet(f'QDialog{{background:{dlg_bg}; color:{text_color};}}')
+    if table is not None:
+        palette = table.palette()
+        palette.setColor(QPalette.Highlight, QColor(sel_bg))
+        palette.setColor(QPalette.HighlightedText, QColor(sel_fg))
+        table.setPalette(palette)
+        table.setStyleSheet(
+            'QTableWidget{'
+            f'  background:{card_bg}; color:{text_color}; border:1px solid {border};'
+            f'  border-radius:8px; selection-background-color:{sel_bg};'
+            f'  selection-color:{sel_fg}; outline:none; font-size:13px;'
+            '}'
+            f'QTableWidget::item{{padding:4px 8px; border-bottom:1px solid {row_sep};}}'
+            f'QTableWidget::item:hover{{background:{hover_bg};}}'
+            f'QTableWidget::item:selected{{background:{sel_bg}; color:{sel_fg};}}'
+            f'QHeaderView{{background:{header_bg}; border:none;}}'
+            'QHeaderView::section{'
+            f'  background:{header_bg}; color:{header_fg}; border:none;'
+            f'  border-bottom:1px solid {border}; padding:6px 8px;'
+            '  font-size:12px; font-weight:600;'
+            '}'
+            'QScrollBar:vertical{background:transparent; width:8px; margin:4px 2px 4px 0;}'
+            f'QScrollBar::handle:vertical{{background:{scroll_handle}; border-radius:4px; min-height:28px;}}'
+            f'QScrollBar::handle:vertical:hover{{background:{scroll_hover};}}'
+            'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical{height:0px;}'
+            'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical{background:transparent;}'
+        )

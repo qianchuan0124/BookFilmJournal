@@ -26,6 +26,9 @@ AVATAR_DIR = CACHE_DIR / 'profile'
 OUTPUT_DIR = ROOT / 'output'
 REPORTS_DIR = OUTPUT_DIR / 'reports'
 PLANS_DIR = OUTPUT_DIR / 'plans'
+BOOKS_DIR = DATA_DIR / 'books'
+BOOK_OPTIMIZED_DIR = BOOKS_DIR / 'optimized'
+BOOK_COVERS_DIR = CACHE_DIR / 'book_covers'
 DB_PATH = DATA_DIR / 'douban_trace.db'
 BOOK_META_CACHE = CACHE_DIR / 'book_meta.json'
 MOVIE_META_CACHE = CACHE_DIR / 'movie_meta.json'
@@ -41,5 +44,8 @@ WISH_LABELS = {'movie': '想看', 'book': '想读'}
 
 
 def ensure_dirs() -> None:
-    for path in (DATA_DIR, CACHE_DIR, COVERS_DIR, AVATAR_DIR, OUTPUT_DIR, REPORTS_DIR, PLANS_DIR):
+    for path in (
+        DATA_DIR, CACHE_DIR, COVERS_DIR, AVATAR_DIR, OUTPUT_DIR, REPORTS_DIR, PLANS_DIR,
+        BOOKS_DIR, BOOK_OPTIMIZED_DIR, BOOK_COVERS_DIR,
+    ):
         path.mkdir(parents=True, exist_ok=True)
