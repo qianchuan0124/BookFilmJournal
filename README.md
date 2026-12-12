@@ -311,7 +311,8 @@ GUIDE_PREVIEW_DIR=~/Desktop/preview .venv/bin/python tools/make_guide_images.py
 │   ├── 云同步与备份协议.md     # 云同步与 iOS 侧车协议
 │   └── images/                 # README 功能展示图片
 ├── tests/
-│   └── test_kindle.py          # 本地书库 / Kindle / 云同步隔离单元测试
+│   ├── test_kindle.py                  # 本地书库 / Kindle / 云同步隔离单元测试
+│   └── test_reports_and_poster_wall.py # 报告生成与海报墙单元测试
 ├── tools/
 │   ├── make_guide_images.py    # 生成功能展示图片
 │   └── release_tag.py          # 一键重建并推送发布标签

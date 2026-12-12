@@ -43,6 +43,7 @@ class ReportItem:
     comment: str
     cover: str
     cover_url: str
+    media_type: str = ''
     tags: list[str] = field(default_factory=list)
     year: Optional[int] = None
     duration: Optional[int] = None
@@ -67,26 +68,62 @@ def _load_items(db: Database, media_type: str, month: Optional[str] = None,
                 start_date: str = '', end_date: str = '') -> list[ReportItem]:
     rows = db.list_records(media_type, month, start_date=start_date, end_date=end_date)
     meta_cache = load_book_meta() if media_type == 'book' else {}
+    db_book_meta = (
+        {entry['subject_id']: entry for entry in db.book_page_entries()}
+        if media_type == 'book' else {}
+    )
+    db_movie_meta = (
+        {entry['subject_id']: entry for entry in db.movie_duration_entries()}
+        if media_type == 'movie' else {}
+    )
     items = []
     for row in rows:
         intro = row['intro'] or ''
+        sid = str(row['subject_id'] or '')
         if media_type == 'movie':
             tags = parse_genres(intro)
             year = parse_year(intro)
-            duration = (manual_movie_duration(row['subject_id'])
-                        or parse_duration(intro) or movie_duration(row['subject_id']))
+            db_entry = db_movie_meta.get(sid)
+            db_manual = (
+                int(db_entry['duration_minutes'])
+                if db_entry and db_entry.get('duration_manual') and int(db_entry.get('duration_minutes') or 0) > 0
+                else None
+            )
+            db_minutes = (
+                int(db_entry['duration_minutes'])
+                if db_entry and int(db_entry.get('duration_minutes') or 0) > 0
+                else None
+            )
+            duration = (
+                db_manual
+                or manual_movie_duration(sid)
+                or parse_duration(intro)
+                or db_minutes
+                or movie_duration(sid)
+            )
             pages = None
             word_count = 0
         else:
-            meta = meta_cache.get(row['subject_id'], {})
+            meta = meta_cache.get(sid, {})
             tags = [book_category(row['title'])]
             year = parse_year(' '.join(meta.get('pubdate') or [])) or parse_year(intro)
             duration = None
-            pages = parse_pages(meta.get('pages'))
+            db_entry = db_book_meta.get(sid)
+            db_manual_pages = (
+                int(db_entry['pages'])
+                if db_entry and db_entry.get('pages_manual') and int(db_entry.get('pages') or 0) > 0
+                else None
+            )
+            db_pages = (
+                int(db_entry['pages'])
+                if db_entry and int(db_entry.get('pages') or 0) > 0
+                else None
+            )
+            pages = db_manual_pages or parse_pages(meta.get('pages')) or db_pages
             word_count = int(row['word_count'] or 0)
         items.append(ReportItem(
             record_id=row['id'],
-            subject_id=row['subject_id'],
+            subject_id=sid,
             title=row['title'],
             url=row['url'],
             rating=int(row['rating'] or 0),
@@ -94,6 +131,7 @@ def _load_items(db: Database, media_type: str, month: Optional[str] = None,
             comment=row['comment'] or '',
             cover=row['cover_path'] or '',
             cover_url=row['cover_url'] or '',
+            media_type=media_type,
             tags=tags,
             year=year,
             duration=duration,
@@ -221,10 +259,11 @@ def _render_highlights(items: list[ReportItem], scope: str, media_type: str, rep
     last = distinct(sorted(items, key=lambda x: (x.date, x.rating), reverse=True), {featured.record_id})
     comments = [item for item in sorted(items, key=lambda x: len(x.comment), reverse=True) if item.comment]
     longest = distinct(comments, {featured.record_id}) if comments else featured
+    verb = '读' if media_type == 'book' else '看'
     if scope == 'month':
-        labels = ('本期首看', '本期收官', '最长短评')
+        labels = (f'本期首{verb}', '本期收官', '最长短评')
     elif scope == 'year':
-        labels = ('年度首看', '年度收官', '最长短评')
+        labels = (f'年度首{verb}', '年度收官', '最长短评')
     else:
         labels = ('首次记录', '最近记录', '最长短评')
     cards = []
@@ -833,11 +872,13 @@ def generate_report(db: Database, media_type: str, scope: str, month: Optional[s
             wall_path = report_dir / f'{html_path.stem}_wall.jpg'
             wall_info = generate_poster_wall(ranked, wall_path, theme=theme)
             rel_path = os.path.relpath(wall_path, report_dir).replace(os.sep, '/')
+            stamp = int(wall_path.stat().st_mtime) if wall_path.exists() else 0
+            img_src = f'{rel_path}?v={stamp}' if stamp else rel_path
             poster_wall = (
                 f'<div class="poster-wall-image-wrap"><a href="{e(rel_path)}" target="_blank" rel="noopener">'
-                f'<img class="poster-wall-image" src="{e(rel_path)}" alt="整合海报"'
+                f'<img class="poster-wall-image" src="{e(img_src)}" alt="整合海报"'
                 f' width="{wall_info["width"]}" height="{wall_info["height"]}"></a></div>'
-                f'<p class="prefs-note">共 {len(items)} 条，评分最高的居中且最大，其余按评分分配大小格。</p>'
+                f'<p class="prefs-note">共 {len(items)} 条，评分最高的居中高亮展示，其余按评分分配大小格。</p>'
             )
             result_wall = str(wall_path)
         except Exception as exc:
@@ -929,63 +970,41 @@ def render_png(html_path: Path, png_path: Path) -> None:
     _render_png_browser(html_path, png_path, qt_error)
 
 
-def _render_png_qt(html_path: Path, png_path: Path) -> None:
-    from PySide6.QtCore import QEvent, QEventLoop, QMarginsF, QSize, QSizeF, QTimer, QUrl
-    from PySide6.QtGui import QImage, QPageLayout, QPageSize, QPainter
+_REPORT_READY_JS = (
+    "(() => {"
+    "  window.__reportReady = false;"
+    "  const imgs = Array.from(document.images || []);"
+    "  for (const img of imgs) { if (img.loading === 'lazy') img.loading = 'eager'; }"
+    "  const waitImg = (img) => (img.complete && img.naturalWidth > 0)"
+    "    ? Promise.resolve()"
+    "    : new Promise((resolve) => {"
+    "        img.addEventListener('load', resolve, { once: true });"
+    "        img.addEventListener('error', resolve, { once: true });"
+    "        setTimeout(resolve, 2800);"
+    "      });"
+    "  const fonts = (document.fonts && document.fonts.ready)"
+    "    ? document.fonts.ready.catch(() => {}) : Promise.resolve();"
+    "  Promise.all([fonts, ...imgs.map(waitImg)]).then(() => {"
+    "    requestAnimationFrame(() => { window.__reportReady = true; });"
+    "  });"
+    "})()"
+)
+_MEASURE_HEIGHT_JS = (
+    "(() => { const f=document.querySelector('footer');"
+    " return f ? Math.ceil(f.getBoundingClientRect().bottom + window.scrollY) + 28"
+    " : Math.max(document.body.scrollHeight, document.documentElement.scrollHeight); })()"
+)
+
+
+def _pdf_bytes_to_png(pdf_bytes: bytes, png_path: Path) -> None:
+    from PySide6.QtCore import QSize
+    from PySide6.QtGui import QImage, QPainter
     from PySide6.QtPdf import QPdfDocument
-    from PySide6.QtWebEngineCore import QWebEnginePage
-    from PySide6.QtWidgets import QApplication
 
-    if QApplication.instance() is None:
-        raise RuntimeError('图形环境不可用')
-    page = QWebEnginePage()
-    load_loop = QEventLoop()
-    loaded = {'ok': False}
-    def on_load(ok: bool) -> None:
-        loaded['ok'] = bool(ok)
-        load_loop.quit()
-    page.loadFinished.connect(on_load)
-    page.load(QUrl.fromLocalFile(str(Path(html_path).resolve())))
-    QTimer.singleShot(30000, load_loop.quit)
-    load_loop.exec()
-    if not loaded['ok']:
-        raise RuntimeError('页面加载失败')
-    settle = QEventLoop()
-    QTimer.singleShot(600, settle.quit)
-    settle.exec()
-
-    measured = {}
-    measure_loop = QEventLoop()
-    def on_measure(value) -> None:
-        measured['height'] = int(value or 0)
-        measure_loop.quit()
-    js = ("(() => { const f=document.querySelector('footer');"
-          " return f ? Math.ceil(f.getBoundingClientRect().bottom + window.scrollY) + 28"
-          " : Math.max(document.body.scrollHeight, document.documentElement.scrollHeight); })()")
-    page.runJavaScript(js, 0, on_measure)
-    QTimer.singleShot(15000, measure_loop.quit)
-    measure_loop.exec()
-    height = int(measured.get('height') or 0)
-    if height <= 0:
-        raise RuntimeError('无法测量页面高度')
-
-    width = 1220
-    layout = QPageLayout(
-        QPageSize(QSizeF(width * 0.75, height * 0.75), QPageSize.Unit.Point, 'report'),
-        QPageLayout.Portrait, QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Point,
-    )
-    pdf_data = {}
-    pdf_loop = QEventLoop()
-    def on_pdf(data) -> None:
-        pdf_data['bytes'] = bytes(data)
-        pdf_loop.quit()
-    page.printToPdf(on_pdf, layout)
-    QTimer.singleShot(60000, pdf_loop.quit)
-    pdf_loop.exec()
-    if not pdf_data.get('bytes'):
+    if not pdf_bytes:
         raise RuntimeError('PDF 渲染失败')
     pdf_path = Path(tempfile.gettempdir()) / f'douban_trace_{uuid.uuid4().hex}.pdf'
-    pdf_path.write_bytes(pdf_data['bytes'])
+    pdf_path.write_bytes(pdf_bytes)
     document = None
     try:
         document = QPdfDocument()
@@ -1023,30 +1042,89 @@ def _render_png_qt(html_path: Path, png_path: Path) -> None:
             pdf_path.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _render_png_qt(html_path: Path, png_path: Path) -> None:
+    from PySide6.QtCore import QEvent, QEventLoop, QMarginsF, QSizeF, QTimer, QUrl
+    from PySide6.QtGui import QPageLayout, QPageSize
+    from PySide6.QtWebEngineCore import QWebEnginePage
+    from PySide6.QtWidgets import QApplication
+
+    if QApplication.instance() is None:
+        raise RuntimeError('图形环境不可用')
+    page = QWebEnginePage()
+    load_loop = QEventLoop()
+    loaded = {'ok': False}
+    def on_load(ok: bool) -> None:
+        loaded['ok'] = bool(ok)
+        load_loop.quit()
+    page.loadFinished.connect(on_load)
+    page.load(QUrl.fromLocalFile(str(Path(html_path).resolve())))
+    QTimer.singleShot(30000, load_loop.quit)
+    load_loop.exec()
+    if not loaded['ok']:
+        raise RuntimeError('页面加载失败')
+    settle = QEventLoop()
+    page.runJavaScript(_REPORT_READY_JS)
+    poll = QTimer()
+    poll.setInterval(80)
+    def _poll_ready() -> None:
+        page.runJavaScript('Boolean(window.__reportReady)', 0,
+                           lambda ok: settle.quit() if ok else None)
+    poll.timeout.connect(_poll_ready)
+    poll.start()
+    QTimer.singleShot(3500, settle.quit)
+    settle.exec()
+    poll.stop()
+
+    measured = {}
+    measure_loop = QEventLoop()
+    def on_measure(value) -> None:
+        measured['height'] = int(value or 0)
+        measure_loop.quit()
+    page.runJavaScript(_MEASURE_HEIGHT_JS, 0, on_measure)
+    QTimer.singleShot(15000, measure_loop.quit)
+    measure_loop.exec()
+    height = int(measured.get('height') or 0)
+    if height <= 0:
+        raise RuntimeError('无法测量页面高度')
+
+    width = 1220
+    layout = QPageLayout(
+        QPageSize(QSizeF(width * 0.75, height * 0.75), QPageSize.Unit.Point, 'report'),
+        QPageLayout.Portrait, QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Point,
+    )
+    pdf_data = {}
+    pdf_loop = QEventLoop()
+    def on_pdf(data) -> None:
+        pdf_data['bytes'] = bytes(data)
+        pdf_loop.quit()
+    page.printToPdf(on_pdf, layout)
+    QTimer.singleShot(60000, pdf_loop.quit)
+    pdf_loop.exec()
+    _pdf_bytes_to_png(pdf_data.get('bytes') or b'', Path(png_path))
     page.deleteLater()
     QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def _trim_report_image(canvas):
+    from PIL import Image, ImageChops
+    from PySide6.QtGui import QImage
+
     width, height = canvas.width(), canvas.height()
     if width <= 0 or height <= 0:
         return canvas
-    background = canvas.pixelColor(width - 4, height - 4)
-    step_x = max(1, width // 12)
-    last = 0
-    for y in range(height - 1, -1, -1):
-        for x in range(0, width, step_x):
-            color = canvas.pixelColor(x, y)
-            if (abs(color.red() - background.red())
-                    + abs(color.green() - background.green())
-                    + abs(color.blue() - background.blue())) > 18:
-                last = y
-                break
-        else:
-            continue
-        break
-    if last and last < height - 1:
-        return canvas.copy(0, 0, width, min(height, last + 28))
+    rgba = canvas.convertToFormat(QImage.Format_RGBA8888)
+    raw = bytes(rgba.constBits())
+    img = Image.frombuffer(
+        'RGBA', (width, height), raw, 'raw', 'RGBA', rgba.bytesPerLine(), 1,
+    ).convert('RGB')
+    bg_color = img.getpixel((max(0, width - 4), max(0, height - 4)))
+    diff = ImageChops.difference(img, Image.new('RGB', (width, height), bg_color))
+    mask = diff.convert('L').point(lambda value: 255 if value > 6 else 0)
+    bbox = mask.getbbox()
+    if bbox and bbox[3] < height:
+        return canvas.copy(0, 0, width, min(height, bbox[3] + 28))
     return canvas
 
 

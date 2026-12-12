@@ -1,23 +1,23 @@
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QDate, QThread, Qt, Signal, QUrl
+from PySide6.QtCore import QDate, QObject, QThread, QTimer, Qt, Signal, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QVBoxLayout, QWidget,
+    QFrame, QHBoxLayout, QVBoxLayout, QWidget,
 )
 
 from qfluentwidgets import (
     BodyLabel, CalendarPicker, CaptionLabel, CardWidget, CheckBox, ComboBox,
-    InfoBar, InfoBarPosition, MessageBox, ProgressBar,
-    PushButton, StrongBodyLabel, TitleLabel,
+    IndeterminateProgressRing, InfoBar, InfoBarPosition, MessageBox, ProgressBar,
+    PushButton, StrongBodyLabel, TitleLabel, qconfig,
 )
 
 from app.config import DB_PATH, REPORTS_DIR
 from app.db import Database
 from app.profile import effective_name
 from app.ui.scroll_area import SmoothScrollArea
-from app.ui.styles import primary_button
+from app.ui.styles import primary_button, surface_style
 
 SCOPE_MONTH = '指定月份'
 SCOPE_YEAR = '指定年份'
@@ -86,24 +86,210 @@ class BatchReportWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class _PdfToPngWorker(QThread):
+    succeeded = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, pdf_bytes: bytes, png_path: Path, parent=None):
+        super().__init__(parent)
+        self.pdf_bytes = pdf_bytes
+        self.png_path = Path(png_path)
+
+    def run(self) -> None:
+        from app.reports import _pdf_bytes_to_png
+
+        try:
+            _pdf_bytes_to_png(self.pdf_bytes, self.png_path)
+            self.succeeded.emit(str(self.png_path))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class _BrowserPngWorker(QThread):
+    succeeded = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, html_path: Path, png_path: Path, qt_error: str = '', parent=None):
+        super().__init__(parent)
+        self.html_path = Path(html_path)
+        self.png_path = Path(png_path)
+        self.qt_error = qt_error
+
+    def run(self) -> None:
+        from app.reports import _render_png_browser
+
+        try:
+            _render_png_browser(self.html_path, self.png_path, self.qt_error)
+            self.succeeded.emit(str(self.png_path))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class _AsyncPngExporter(QObject):
+    """全程异步导出 PNG：无嵌套事件循环、无 WaitCursor，用户可自由切换其他页面。"""
+    succeeded = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, html_path: Path, png_path: Path, parent=None):
+        super().__init__(parent)
+        self.html_path = Path(html_path)
+        self.png_path = Path(png_path)
+        self._page = None
+        self._worker = None
+        self._done = False
+        self._ready_poll = QTimer(self)
+        self._ready_poll.setInterval(80)
+        self._ready_poll.timeout.connect(self._poll_ready)
+        self._timeout = QTimer(self)
+        self._timeout.setSingleShot(True)
+
+    def start(self) -> None:
+        try:
+            from PySide6.QtWebEngineCore import QWebEnginePage
+
+            self._page = QWebEnginePage(self)
+            self._page.loadFinished.connect(self._on_loaded)
+            self._start_timeout(30000, self._on_load_timeout)
+            self._page.load(QUrl.fromLocalFile(str(self.html_path.resolve())))
+        except Exception as exc:
+            self._fallback_browser(str(exc))
+
+    def _start_timeout(self, ms: int, slot) -> None:
+        self._timeout.stop()
+        try:
+            self._timeout.timeout.disconnect()
+        except (TypeError, RuntimeError):
+            pass
+        self._timeout.timeout.connect(slot)
+        self._timeout.start(ms)
+
+    def _cleanup_page(self) -> None:
+        self._ready_poll.stop()
+        self._timeout.stop()
+        if self._page is not None:
+            self._page.deleteLater()
+            self._page = None
+
+    def _on_load_timeout(self) -> None:
+        if not self._done:
+            self._fallback_browser('页面加载超时')
+
+    def _on_loaded(self, ok: bool) -> None:
+        if self._done or self._page is None:
+            return
+        if not ok:
+            self._fallback_browser('页面加载失败')
+            return
+        from app.reports import _REPORT_READY_JS
+
+        self._page.runJavaScript(_REPORT_READY_JS)
+        self._start_timeout(3500, self._measure_height)
+        self._ready_poll.start()
+
+    def _poll_ready(self) -> None:
+        if self._done or self._page is None:
+            self._ready_poll.stop()
+            return
+        self._page.runJavaScript('Boolean(window.__reportReady)', 0, self._on_ready_flag)
+
+    def _on_ready_flag(self, ready) -> None:
+        if ready and not self._done:
+            self._measure_height()
+
+    def _measure_height(self) -> None:
+        if self._done or self._page is None:
+            return
+        self._ready_poll.stop()
+        from app.reports import _MEASURE_HEIGHT_JS
+
+        self._start_timeout(15000, lambda: self._fallback_browser('页面高度测量超时'))
+        self._page.runJavaScript(_MEASURE_HEIGHT_JS, 0, self._on_measured)
+
+    def _on_measured(self, value) -> None:
+        if self._done or self._page is None:
+            return
+        height = int(value or 0)
+        if height <= 0:
+            self._fallback_browser('无法测量页面高度')
+            return
+        from PySide6.QtCore import QMarginsF, QSizeF
+        from PySide6.QtGui import QPageLayout, QPageSize
+
+        width = 1220
+        layout = QPageLayout(
+            QPageSize(QSizeF(width * 0.75, height * 0.75), QPageSize.Unit.Point, 'report'),
+            QPageLayout.Portrait, QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Point,
+        )
+        self._start_timeout(60000, lambda: self._fallback_browser('PDF 渲染超时'))
+        self._page.printToPdf(self._on_pdf_ready, layout)
+
+    def _on_pdf_ready(self, data) -> None:
+        if self._done:
+            return
+        pdf_bytes = bytes(data) if data else b''
+        self._cleanup_page()
+        if not pdf_bytes:
+            self._fallback_browser('PDF 渲染失败')
+            return
+        self._worker = _PdfToPngWorker(pdf_bytes, self.png_path, self)
+        self._worker.succeeded.connect(self._emit_ok)
+        self._worker.failed.connect(self._fallback_browser)
+        self._worker.start()
+
+    def _fallback_browser(self, qt_error: str) -> None:
+        if self._done:
+            return
+        self._cleanup_page()
+        self._worker = _BrowserPngWorker(self.html_path, self.png_path, qt_error, self)
+        self._worker.succeeded.connect(self._emit_ok)
+        self._worker.failed.connect(self._emit_fail)
+        self._worker.start()
+
+    def _emit_ok(self, path: str) -> None:
+        if self._done:
+            return
+        self._done = True
+        self.succeeded.emit(path)
+
+    def _emit_fail(self, error: str) -> None:
+        if self._done:
+            return
+        self._done = True
+        self.failed.emit(error)
+
+
+def _attach_button_spinner(button) -> IndeterminateProgressRing:
+    """在按钮内部左侧挂载一个紧凑的环形 loading，默认隐藏。"""
+    spinner = IndeterminateProgressRing(button)
+    spinner.setFixedSize(14, 14)
+    spinner.setStrokeWidth(2)
+    spinner.hide()
+    return spinner
+
+
+def _position_button_spinner(button, spinner: IndeterminateProgressRing) -> None:
+    y = max(0, (button.height() - spinner.height()) // 2)
+    spinner.move(12, y)
+
+
 class ReportFileRow(QFrame):
     open_requested = Signal(str)
     delete_requested = Signal(list)
     open_dir_requested = Signal(str)
 
     def __init__(self, title: str, meta: str, html_path: str, png_path: str,
-                 files: list[str] = None, parent=None):
+                 wall_path: str = '', files: list[str] = None, parent=None):
         super().__init__(parent)
         self.html_path = html_path
         self.png_path = png_path
+        self.wall_path = wall_path
         self.files = files or []
         self.setObjectName('reportFileRow')
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setStyleSheet("""
-            #reportFileRow { background-color: rgba(255,255,255,0.03); border-radius: 9px; }
-            #reportFileRow:hover { background-color: rgba(255,255,255,0.06); }
-        """)
+        self._apply_theme()
+        qconfig.themeChanged.connect(self._apply_theme)
+        self.destroyed.connect(self._disconnect_theme)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(12)
@@ -135,18 +321,33 @@ class ReportFileRow(QFrame):
             open_png.setToolTip('打开完整报告 PNG')
             open_png.clicked.connect(lambda: self.open_requested.emit(png_path))
             layout.addWidget(open_png)
+        if wall_path:
+            open_wall = PushButton('打开海报', self)
+            open_wall.setFixedWidth(88)
+            open_wall.setToolTip('打开整合海报大图')
+            open_wall.clicked.connect(lambda: self.open_requested.emit(wall_path))
+            layout.addWidget(open_wall)
         open_dir = PushButton('打开目录', self)
         open_dir.setFixedWidth(96)
-        open_dir.clicked.connect(lambda: self.open_dir_requested.emit(png_path or html_path))
+        open_dir.clicked.connect(lambda: self.open_dir_requested.emit(png_path or html_path or wall_path))
         layout.addWidget(open_dir)
         delete_button = PushButton('删除', self)
         delete_button.setFixedWidth(58)
         delete_button.clicked.connect(lambda: self.delete_requested.emit(self.files))
         layout.addWidget(delete_button)
 
+    def _apply_theme(self, *_) -> None:
+        self.setStyleSheet(surface_style('reportFileRow', 9))
+
+    def _disconnect_theme(self, *_) -> None:
+        try:
+            qconfig.themeChanged.disconnect(self._apply_theme)
+        except (TypeError, RuntimeError):
+            pass
+
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self.open_requested.emit(self.html_path or self.png_path)
+            self.open_requested.emit(self.html_path or self.png_path or self.wall_path)
         super().mouseReleaseEvent(event)
 
 
@@ -156,6 +357,9 @@ class ReportPage(QWidget):
         self.db = db
         self.setObjectName('reportPage')
         self.worker = None
+        self._png_exporter = None
+        self._pending_result = None
+        self._active_mode = ''
         self.recent_path = ''
         self._dirty = False
         self._initialized = False
@@ -230,9 +434,13 @@ class ReportPage(QWidget):
         row3.addWidget(self.png_checkbox)
         row3.addStretch(1)
         self.generate_button = primary_button('生成报告', card)
+        self.generate_button.setMinimumWidth(116)
+        self.generate_spinner = _attach_button_spinner(self.generate_button)
         self.generate_button.clicked.connect(self.generate)
         row3.addWidget(self.generate_button)
         self.batch_button = PushButton('生成全部月报', card)
+        self.batch_button.setMinimumWidth(132)
+        self.batch_spinner = _attach_button_spinner(self.batch_button)
         self.batch_button.clicked.connect(self.generate_all_months)
         row3.addWidget(self.batch_button)
         card_layout.addLayout(row3)
@@ -366,16 +574,19 @@ class ReportPage(QWidget):
         for mtime, stem, files in entries:
             html_path = str(files['html']) if 'html' in files else ''
             png_path = str(files['png']) if 'png' in files else ''
+            wall_path = str(files['wall']) if 'wall' in files else ''
             sizes = []
             if 'html' in files:
                 sizes.append(f"HTML {self._file_size(files['html'])}")
             if 'png' in files:
                 sizes.append(f"PNG {self._file_size(files['png'])}")
+            if 'wall' in files:
+                sizes.append(f"海报 {self._file_size(files['wall'])}")
             meta = (f"{datetime.fromtimestamp(mtime).strftime('%Y-%m-%d %H:%M')} · "
                     + ' · '.join(sizes))
-            files = [str(path) for path in files.values()]
+            all_files = [str(path) for path in files.values()]
             row = ReportFileRow(self._report_name(stem), meta, html_path, png_path,
-                                files, self.reports_container)
+                                wall_path, all_files, self.reports_container)
             row.open_requested.connect(self.open_report_file)
             row.delete_requested.connect(self.delete_report)
             row.open_dir_requested.connect(self.open_report_dir)
@@ -497,7 +708,29 @@ class ReportPage(QWidget):
         self.start_picker.setEnabled(scope == 'range')
         self.end_picker.setEnabled(scope == 'range')
 
-    def _set_busy(self, busy: bool) -> None:
+    def _toast_parent(self):
+        return self.window() or self
+
+    def _set_button_loading(self, button, spinner: IndeterminateProgressRing,
+                            loading: bool, text: str) -> None:
+        button.setText(text)
+        if loading:
+            _position_button_spinner(button, spinner)
+            spinner.start()
+            spinner.show()
+            spinner.raise_()
+        else:
+            spinner.stop()
+            spinner.hide()
+
+    def _is_busy(self) -> bool:
+        return bool(
+            (self.worker and self.worker.isRunning())
+            or self._png_exporter is not None
+        )
+
+    def _set_busy(self, busy: bool, mode: str = '', text: str = '') -> None:
+        self._active_mode = mode if busy else ''
         self.generate_button.setEnabled(not busy)
         self.batch_button.setEnabled(not busy)
         self.type_combo.setEnabled(not busy)
@@ -508,10 +741,20 @@ class ReportPage(QWidget):
         self.end_picker.setEnabled(not busy and self.current_scope() == 'range')
         self.png_checkbox.setEnabled(not busy)
         self.theme_combo.setEnabled(not busy)
-        self.progress.setVisible(busy)
+        self.progress.setVisible(busy and mode == 'batch')
+        self._set_button_loading(
+            self.generate_button, self.generate_spinner,
+            busy and mode == 'single',
+            (f'    {text}' if (busy and mode == 'single') else '生成报告'),
+        )
+        self._set_button_loading(
+            self.batch_button, self.batch_spinner,
+            busy and mode == 'batch',
+            (f'    {text}' if (busy and mode == 'batch') else '生成全部月报'),
+        )
 
     def generate(self) -> None:
-        if self.worker and self.worker.isRunning():
+        if self._is_busy():
             return
         media_type = self.current_media_type()
         scope = self.current_scope()
@@ -519,20 +762,21 @@ class ReportPage(QWidget):
         year_value = self.current_year() if scope == 'year' else ''
         start_date = end_date = ''
         if scope == 'month' and not month:
-            InfoBar.warning('没有可用月份', '请先同步记录。', parent=self, position=InfoBarPosition.TOP)
+            InfoBar.warning('没有可用月份', '请先同步记录。', parent=self._toast_parent(),
+                            position=InfoBarPosition.TOP_RIGHT)
             return
         if scope == 'year' and not year_value:
-            InfoBar.warning('没有可用年份', '请先同步记录。', parent=self, position=InfoBarPosition.TOP)
+            InfoBar.warning('没有可用年份', '请先同步记录。', parent=self._toast_parent(),
+                            position=InfoBarPosition.TOP_RIGHT)
             return
         if scope == 'range':
             start_date, end_date = self.current_range()
             if start_date > end_date:
-                InfoBar.warning('时间范围无效', '开始日期不能晚于结束日期。', parent=self,
-                                position=InfoBarPosition.TOP)
+                InfoBar.warning('时间范围无效', '开始日期不能晚于结束日期。',
+                                parent=self._toast_parent(), position=InfoBarPosition.TOP_RIGHT)
                 return
-        self._set_busy(True)
-        self.progress.setRange(0, 0)
-        self.status.setText('正在生成报告…')
+        self._set_busy(True, mode='single', text='生成中…')
+        self.status.setText('后台生成报告中，你可以先去其他页面…')
         name = effective_name(self.db)
         self.worker = ReportWorker(
             media_type, scope, month, name,
@@ -543,17 +787,18 @@ class ReportPage(QWidget):
         self.worker.start()
 
     def generate_all_months(self) -> None:
-        if self.worker and self.worker.isRunning():
+        if self._is_busy():
             return
         media_type = self.current_media_type()
         months = self.db.months(media_type)
         if not months:
-            InfoBar.warning('没有可用月份', '请先同步记录。', parent=self, position=InfoBarPosition.TOP)
+            InfoBar.warning('没有可用月份', '请先同步记录。', parent=self._toast_parent(),
+                            position=InfoBarPosition.TOP_RIGHT)
             return
-        self._set_busy(True)
+        self._set_busy(True, mode='batch', text='生成中…')
         self.progress.setRange(0, len(months))
         self.progress.setValue(0)
-        self.status.setText('正在批量生成月报…')
+        self.status.setText('正在后台批量生成月报，你可以先去其他页面…')
         name = effective_name(self.db)
         self.worker = BatchReportWorker(media_type, months, name,
                                         self.current_theme(), self)
@@ -569,34 +814,56 @@ class ReportPage(QWidget):
 
     def _on_batch_done(self, results: list) -> None:
         self._set_busy(False)
-        self.status.setText(f'已生成 {len(results)} 份月报。')
-        InfoBar.success('批量生成完成', f'共生成 {len(results)} 份月报。', parent=self,
-                        position=InfoBarPosition.TOP)
+        suffix = '（批量模式仅导出 HTML，如需 PNG 请单份生成）' if self.png_checkbox.isChecked() else ''
+        self.status.setText(f'已生成 {len(results)} 份月报{suffix}。')
+        InfoBar.success('批量生成完成', f'共生成 {len(results)} 份月报{suffix}。',
+                        parent=self._toast_parent(), position=InfoBarPosition.TOP_RIGHT,
+                        duration=5000 if suffix else 4000)
         if results:
             self._set_recent(results[0]['html'])
         self.refresh_reports()
 
     def _on_generated(self, result: dict) -> None:
         if self.png_checkbox.isChecked() and result.get('html'):
-            from app.reports import render_png
+            self._pending_result = result
+            self._set_button_loading(
+                self.generate_button, self.generate_spinner, True, '    导出 PNG…',
+            )
+            self.status.setText('HTML 已就绪，后台导出 PNG 中，你可以先去其他页面…')
+            html_path = Path(result['html'])
+            png_path = html_path.with_suffix('.png')
+            self._png_exporter = _AsyncPngExporter(html_path, png_path, self)
+            self._png_exporter.succeeded.connect(self._on_png_done)
+            self._png_exporter.failed.connect(self._on_png_failed)
+            self._png_exporter.start()
+            return
+        self._finish_single(result)
 
-            self.status.setText('正在导出 PNG…')
-            QApplication.processEvents()
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            try:
-                html_path = Path(result['html'])
-                png_path = html_path.with_suffix('.png')
-                render_png(html_path, png_path)
-                result['png'] = str(png_path)
-            except Exception as exc:
-                result['png_error'] = str(exc)
-            finally:
-                QApplication.restoreOverrideCursor()
+    def _on_png_done(self, png_path: str) -> None:
+        result = self._pending_result or {}
+        result['png'] = png_path
+        self._cleanup_exporter()
+        self._finish_single(result)
+
+    def _on_png_failed(self, error: str) -> None:
+        result = self._pending_result or {}
+        result['png_error'] = error
+        self._cleanup_exporter()
+        self._finish_single(result)
+
+    def _cleanup_exporter(self) -> None:
+        if self._png_exporter is not None:
+            self._png_exporter.deleteLater()
+            self._png_exporter = None
+        self._pending_result = None
+
+    def _finish_single(self, result: dict) -> None:
         self._set_busy(False)
         self.progress.setRange(0, 100)
         self.progress.setValue(100)
         self.progress.hide()
-        self._set_recent(result['html'])
+        if result.get('html'):
+            self._set_recent(result['html'])
         self.refresh_reports()
         if result.get('png'):
             message = '报告与 PNG 已生成。'
@@ -606,16 +873,20 @@ class ReportPage(QWidget):
             message = '报告已生成。'
         self.status.setText(message)
         if result.get('png_error'):
-            InfoBar.warning('PNG 导出失败', result['png_error'], parent=self,
-                            position=InfoBarPosition.TOP, duration=5000)
+            InfoBar.warning('PNG 导出失败', result['png_error'],
+                            parent=self._toast_parent(), position=InfoBarPosition.TOP_RIGHT,
+                            duration=6000)
         else:
-            InfoBar.success('生成完成', message, parent=self, position=InfoBarPosition.TOP)
+            InfoBar.success('生成完成', message, parent=self._toast_parent(),
+                            position=InfoBarPosition.TOP_RIGHT, duration=4500)
 
     def _on_failed(self, error: str) -> None:
+        self._cleanup_exporter()
         self._set_busy(False)
         self.progress.hide()
         self.status.setText(f'生成失败：{error}')
-        InfoBar.error('生成失败', error, parent=self, position=InfoBarPosition.TOP, duration=5000)
+        InfoBar.error('生成失败', error, parent=self._toast_parent(),
+                      position=InfoBarPosition.TOP_RIGHT, duration=6000)
 
     def _set_recent(self, path: str) -> None:
         self.recent_path = path

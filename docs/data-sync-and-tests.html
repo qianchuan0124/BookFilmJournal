@@ -111,7 +111,7 @@
 <body>
 <div class="wrap">
 <h1>书影记录 · 数据结构与单元测试</h1>
-<p class="sub">SQLite 主库（14 张表 / 12 个索引） · 云快照与 iOS v1.3 侧车 · 本地书库 / Kindle 本机隔离 · 问题复盘与 unittest</p>
+<p class="sub">SQLite 主库（14 张表 / 12 个索引） · 云快照与 iOS v1.3 侧车 · 本地书库 / Kindle 本机隔离 · 问题复盘与 unittest（14 项）</p>
 
 <div class="tabs">
   <button type="button" class="active" onclick="show(0)">① 存储总览</button>
@@ -717,8 +717,8 @@
 <div class="panel" id="p5">
   <h2>自动化单元测试概览</h2>
   <div class="stat-row">
-    <div class="stat"><b>1</b><span>unittest 测试文件</span></div>
-    <div class="stat"><b>9</b><span>自动化测试用例</span></div>
+    <div class="stat"><b>2</b><span>unittest 测试文件</span></div>
+    <div class="stat"><b>14</b><span>自动化测试用例</span></div>
     <div class="stat"><b>0</b><span>额外测试框架依赖</span></div>
     <div class="stat"><b>CI</b><span>已接入编译与单测</span></div>
   </div>
@@ -729,7 +729,7 @@
 .venv/bin/python -m compileall -q app main.py packaging tools tests</pre>
   </div>
 
-  <h2>已沉淀的问题场景与回归用例（9 项）</h2>
+  <h2>已沉淀的问题场景与回归用例（14 项）</h2>
   <div class="tbl-grid">
     <!-- Group A: Kindle 标注与 EPUB 解析 -->
     <div class="group-h"><span class="dot-badge" style="background:#58a6ff"></span><span>Kindle 标注与 EPUB 解析</span><span class="group-count">3 项</span></div>
@@ -845,9 +845,68 @@
       <span class="status auto">unittest · test_cloud_sync_local_only_isolation_and_restore</span>
       <span class="test-time">tests/test_kindle.py</span>
     </div>
+
+    <!-- Group E: 报告与海报墙 -->
+    <div class="group-h"><span class="dot-badge" style="background:#d2a8ff"></span><span>报告生成与海报墙</span><span class="group-count">5 项</span></div>
+    <div class="group-desc">覆盖海报墙全尺寸零重叠与零截断布局、智能裁切/模糊衬底、SQLite 元数据优先读取、端到端报告生成与全宽精准裁边。</div>
+
+    <div class="rel-card issue-card">
+      <div class="rel-title">海报墙全规模零重叠、保留间距与零截断</div>
+      <div class="rel-body">验证 5–420 条全规模下无矩形重叠、保留 <code>CELL_GAP</code> 间距、7–15 条采用 2×2 主格减少重复，且数百条时不静默丢作品。</div>
+      <div class="case-detail">
+        <p><b>遇到场景</b>：旧逻辑在末行遇大格时强行拉散小格造成叠画覆盖，且 <code>_fit_rows</code> 仅循环 12 次导致数百条记录被静默截断。</p>
+        <p><b>要解决的问题</b>：移除末行拉伸、取消 <code>bleed</code> 贴边、放开行拟合上限，确保所有输入条目完整入画且任意两格零重叠。</p>
+      </div>
+      <span class="status auto">unittest · test_mosaic_layout_has_no_overlap_and_no_truncation_across_sizes</span>
+      <span class="test-time">tests/test_reports_and_poster_wall.py</span>
+    </div>
+
+    <div class="rel-card issue-card">
+      <div class="rel-title">智能裁切、宽图模糊衬底与去重计数</div>
+      <div class="rel-body">接近 2:3 的封面直接锐利铺满，极端宽图走 1/4 缩略模糊衬底；缺封面占位格显示书名，且 <code>used</code> 按去重作品统计。</div>
+      <div class="case-detail">
+        <p><b>遇到场景</b>：旧版对每张封面无条件做全尺寸高斯模糊既慢又发糊，且重复补位会让 <code>used</code> 大于作品总数。</p>
+        <p><b>要解决的问题</b>：按宽高比偏差分流渲染（暗色/亮色均验证），并确保重复补位槽不会虚增 <code>used</code>。</p>
+      </div>
+      <span class="status auto">unittest · test_generate_poster_wall_direct_fit_blur_placeholder_and_unique_used_count</span>
+      <span class="test-time">tests/test_reports_and_poster_wall.py</span>
+    </div>
+
+    <div class="rel-card issue-card">
+      <div class="rel-title">报告优先读取 SQLite 页数/时长并透传 media_type</div>
+      <div class="rel-body"><code>_load_items()</code> 批量读取 <code>book_meta</code> / <code>movie_meta</code> 手动修正值，并为 <code>ReportItem</code> 写入 <code>media_type</code>。</div>
+      <div class="case-detail">
+        <p><b>遇到场景</b>：本机 JSON 缓存为空但 SQLite 已存有手动修正的页数/时长，且旧 <code>ReportItem</code> 缺 <code>media_type</code> 导致海报墙拉图命名错位。</p>
+        <p><b>要解决的问题</b>：优先采用 SQLite 手动值并正确回填 <code>media_type</code>。</p>
+      </div>
+      <span class="status auto">unittest · test_load_items_prefers_sqlite_meta_and_populates_media_type</span>
+      <span class="test-time">tests/test_reports_and_poster_wall.py</span>
+    </div>
+
+    <div class="rel-card issue-card">
+      <div class="rel-title">读书报告文案与海报墙端到端生成</div>
+      <div class="rel-body">端到端生成亮色读书年报与整合海报，验证「年度首读」文案修正及防缓存 <code>?v=</code> 图片引用。</div>
+      <div class="case-detail">
+        <p><b>遇到场景</b>：读书报告的高光卡此前固定写死「本期首看 / 年度首看」，且重新生成同名报告时浏览器可能命中旧海报墙缓存。</p>
+        <p><b>要解决的问题</b>：按媒体类型区分首读/首看，并为海报墙 <code>&lt;img&gt;</code> 追加修改时间戳参数。</p>
+      </div>
+      <span class="status auto">unittest · test_generate_report_book_labels_and_poster_wall_end_to_end</span>
+      <span class="test-time">tests/test_reports_and_poster_wall.py</span>
+    </div>
+
+    <div class="rel-card issue-card" style="grid-column:1/-1">
+      <div class="rel-title">PNG 长图全宽精准裁边（不漏窄页脚）</div>
+      <div class="rel-body"><code>_trim_report_image()</code> 改用 Pillow 全宽像素差分检测，保留极窄居中页脚并裁去底部多余空白。</div>
+      <div class="case-detail">
+        <p><b>遇到场景</b>：旧实现仅采样 12 列像素，位于采样列缝隙之间的极窄页脚会被误裁掉，且 Python 逐行调用 <code>pixelColor</code> 较慢。</p>
+        <p><b>要解决的问题</b>：借助 <code>QImage</code> RGBA 缓冲区 + <code>ImageChops.difference().getbbox()</code> 一次性全宽定位真实内容底边。</p>
+      </div>
+      <span class="status auto">unittest · test_trim_report_image_preserves_narrow_centered_footer</span>
+      <span class="test-time">tests/test_reports_and_poster_wall.py（需 PySide6）</span>
+    </div>
   </div>
 
-  <div class="note safe"><b>当前覆盖与边界</b>：<code>tests/test_kindle.py</code> 共 <b>9 个自动化用例</b>（标准库 <code>unittest</code>，无需 GUI / 网络）。涉及真实硬件或操作系统特性的场景——如 Kindle USB 挂载与弹出、macOS Keychain / Windows DPAPI 凭据读写、SMTP 外网投递、PySide6 窗口交互与安装包构建——由手工验证与 GitHub Actions 构建流水线补充覆盖。</div>
+  <div class="note safe"><b>当前覆盖与边界</b>：<code>tests/test_kindle.py</code>（9 项）与 <code>tests/test_reports_and_poster_wall.py</code>（5 项，其中 1 项需 PySide6）共 <b>14 个自动化用例</b>（标准库 <code>unittest</code>，无需网络）。涉及真实硬件或操作系统特性的场景——如 Kindle USB 挂载与弹出、macOS Keychain / Windows DPAPI 凭据读写、SMTP 外网投递、PySide6 窗口交互与安装包构建——由手工验证与 GitHub Actions 构建流水线补充覆盖。</div>
 </div>
 </div>
 

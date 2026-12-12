@@ -83,10 +83,10 @@ def parse_year(intro: str) -> Optional[int]:
 
 def parse_genres(intro: str) -> list[str]:
     found = []
-    for token in (intro or '').split('/'):
-        token = token.strip()
-        if token in GENRES and token not in found:
-            found.append(token)
+    for chunk in (intro or '').split('/'):
+        for token in re.split(r'[\s,，、]+', chunk.strip()):
+            if token in GENRES and token not in found:
+                found.append(token)
     return found
 
 
