@@ -7,7 +7,11 @@ import threading
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import QThread, Signal
+try:
+    from PySide6.QtCore import QThread, Signal
+except ImportError:  # 无 GUI 的轻量测试环境不依赖 PySide6
+    QThread = None  # type: ignore[assignment]
+    Signal = None  # type: ignore[assignment]
 
 from app.kindle.device import KindleDeviceInfo
 from app.kindle.names import safe_file_name
@@ -86,33 +90,38 @@ def copy_to_device(device: KindleDeviceInfo, source_path: str | Path, target_nam
     return target
 
 
-class TransferWorker(QThread):
-    progress = Signal(int, int)
-    finished_ok = Signal(str)
-    failed = Signal(str)
+if QThread is not None:
+    class TransferWorker(QThread):
+        progress = Signal(int, int)
+        finished_ok = Signal(str)
+        failed = Signal(str)
 
-    def __init__(self, device: KindleDeviceInfo, source_path: str, target_name: str,
-                 parent=None, cover_path: str = ''):
-        super().__init__(parent)
-        self.device = device
-        self.source_path = source_path
-        self.target_name = target_name
-        self.cover_path = cover_path
-        self._cancel = threading.Event()
+        def __init__(self, device: KindleDeviceInfo, source_path: str, target_name: str,
+                     parent=None, cover_path: str = ''):
+            super().__init__(parent)
+            self.device = device
+            self.source_path = source_path
+            self.target_name = target_name
+            self.cover_path = cover_path
+            self._cancel = threading.Event()
 
-    def cancel(self) -> None:
-        self._cancel.set()
+        def cancel(self) -> None:
+            self._cancel.set()
 
-    def run(self) -> None:
-        try:
-            target = copy_to_device(
-                self.device, self.source_path, self.target_name,
-                progress=lambda done, total: self.progress.emit(done, total),
-                cancel=self._cancel, cover_path=self.cover_path,
-            )
-            self.finished_ok.emit(str(target))
-        except Exception as exc:
-            self.failed.emit(str(exc))
+        def run(self) -> None:
+            try:
+                target = copy_to_device(
+                    self.device, self.source_path, self.target_name,
+                    progress=lambda done, total: self.progress.emit(done, total),
+                    cancel=self._cancel, cover_path=self.cover_path,
+                )
+                self.finished_ok.emit(str(target))
+            except Exception as exc:
+                self.failed.emit(str(exc))
+else:
+    class TransferWorker:  # type: ignore[no-redef]
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError('TransferWorker 需要安装 PySide6。')
 
 
 def transfer_target_name(title: str, extension: str, book_id: int) -> str:

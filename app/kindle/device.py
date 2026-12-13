@@ -7,7 +7,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QObject, QTimer, Signal
+try:
+    from PySide6.QtCore import QObject, QTimer, Signal
+except ImportError:  # 无 GUI 的轻量测试环境不依赖 PySide6
+    QObject = None  # type: ignore[assignment]
+    QTimer = None  # type: ignore[assignment]
+    Signal = None  # type: ignore[assignment]
 
 
 @dataclass(frozen=True)
@@ -90,58 +95,63 @@ def detect_devices() -> list[KindleDeviceInfo]:
     return devices
 
 
-class KindleDeviceWatcher(QObject):
-    device_changed = Signal(object)
+if QObject is not None:
+    class KindleDeviceWatcher(QObject):
+        device_changed = Signal(object)
 
-    def __init__(self, parent=None, interval_ms: int = 2000):
-        super().__init__(parent)
-        self._timer = QTimer(self)
-        self._timer.setInterval(interval_ms)
-        self._timer.timeout.connect(self.poll)
-        self._current: Optional[KindleDeviceInfo] = None
-        self._manual = False
+        def __init__(self, parent=None, interval_ms: int = 2000):
+            super().__init__(parent)
+            self._timer = QTimer(self)
+            self._timer.setInterval(interval_ms)
+            self._timer.timeout.connect(self.poll)
+            self._current: Optional[KindleDeviceInfo] = None
+            self._manual = False
 
-    @property
-    def current(self) -> Optional[KindleDeviceInfo]:
-        return self._current
+        @property
+        def current(self) -> Optional[KindleDeviceInfo]:
+            return self._current
 
-    def start(self) -> None:
-        if not auto_detection_supported():
-            return
-        self._timer.start()
-        self.poll()
-
-    def stop(self) -> None:
-        self._timer.stop()
-
-    def poll(self) -> None:
-        if self._manual:
-            return
-        try:
-            devices = detect_devices()
-        except Exception:
-            devices = []
-        self._set(devices[0] if devices else None)
-
-    def set_manual_device(self, root: str | Path) -> bool:
-        info = validate_device_root(root)
-        if info is None:
-            return False
-        self._manual = True
-        self._timer.stop()
-        self._set(info)
-        return True
-
-    def clear_manual(self) -> None:
-        self._manual = False
-        if auto_detection_supported():
+        def start(self) -> None:
+            if not auto_detection_supported():
+                return
             self._timer.start()
             self.poll()
-        else:
-            self._set(None)
 
-    def _set(self, info: Optional[KindleDeviceInfo]) -> None:
-        if info == self._current:
-            return
-        self._current = info
-        self.device_changed.emit(info)
+        def stop(self) -> None:
+            self._timer.stop()
+
+        def poll(self) -> None:
+            if self._manual:
+                return
+            try:
+                devices = detect_devices()
+            except Exception:
+                devices = []
+            self._set(devices[0] if devices else None)
+
+        def set_manual_device(self, root: str | Path) -> bool:
+            info = validate_device_root(root)
+            if info is None:
+                return False
+            self._manual = True
+            self._timer.stop()
+            self._set(info)
+            return True
+
+        def clear_manual(self) -> None:
+            self._manual = False
+            if auto_detection_supported():
+                self._timer.start()
+                self.poll()
+            else:
+                self._set(None)
+
+        def _set(self, info: Optional[KindleDeviceInfo]) -> None:
+            if info == self._current:
+                return
+            self._current = info
+            self.device_changed.emit(info)
+else:
+    class KindleDeviceWatcher:  # type: ignore[no-redef]
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError('KindleDeviceWatcher 需要安装 PySide6。')
