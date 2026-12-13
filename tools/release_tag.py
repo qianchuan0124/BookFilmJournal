@@ -97,9 +97,13 @@ def main() -> None:
         )
     remote_exists = remote_check.returncode == 0
 
+    notes_file = ROOT / 'docs' / 'releases' / f'{tag}.md'
     if dry_run:
         print(
             f'[release:tag] (dry-run) 本地标签存在：{local_exists}；远端标签存在：{remote_exists}'
+        )
+        print(
+            f'[release:tag] (dry-run) 标签说明文件：{notes_file.relative_to(ROOT) if notes_file.is_file() else "无（将使用标签名作为说明）"}'
         )
         print('[release:tag] (dry-run) 未执行任何修改。')
         return
@@ -115,7 +119,14 @@ def main() -> None:
             raise SystemExit(1)
 
     print(f'[release:tag] 创建并推送标签 {tag}...')
-    if run_git(['tag', tag]).returncode != 0:
+    tag_cmd = (
+        ['tag', '-a', tag, '-F', str(notes_file)]
+        if notes_file.is_file()
+        else ['tag', '-a', tag, '-m', tag]
+    )
+    if notes_file.is_file():
+        print(f'[release:tag] 使用附注标签说明：{notes_file.relative_to(ROOT)}')
+    if run_git(tag_cmd).returncode != 0:
         raise SystemExit(1)
     if run_git(['push', 'origin', tag]).returncode != 0:
         raise SystemExit(1)

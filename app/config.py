@@ -34,7 +34,7 @@ BOOK_META_CACHE = CACHE_DIR / 'book_meta.json'
 MOVIE_META_CACHE = CACHE_DIR / 'movie_meta.json'
 BOOK_WORDS_CACHE = CACHE_DIR / 'book_words.json'
 
-APP_VERSION = '0.1.1'
+APP_VERSION = '0.1.2'
 APP_VERSION_TEXT = f'v{APP_VERSION}'
 
 

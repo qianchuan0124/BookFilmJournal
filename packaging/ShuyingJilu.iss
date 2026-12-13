@@ -4,7 +4,7 @@
 ; 编译前需先执行 PyInstaller，确保 dist\ShuyingJilu\ShuyingJilu.exe 已生成。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.1"
+  #define MyAppVersion "0.1.2"
 #endif
 
 #define MyAppName "书影记录"

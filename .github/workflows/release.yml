@@ -86,7 +86,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: shuyingjilu-mac-arm64
-          path: dist/release/*
+          path: |
+            dist/release/*.dmg
+            dist/release/*.zip
           if-no-files-found: error
 
   build-win:
@@ -198,10 +200,19 @@ jobs:
 
           ls -lh release-assets
 
+          NOTES_FILE="docs/releases/${TAG}.md"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
+            if [ -f "$NOTES_FILE" ]; then
+              gh release edit "$TAG" --notes-file "$NOTES_FILE"
+            fi
           else
-            CREATE_ARGS=(--title "$TAG" --generate-notes)
+            CREATE_ARGS=(--title "$TAG")
+            if [ -f "$NOTES_FILE" ]; then
+              CREATE_ARGS+=(--notes-file "$NOTES_FILE")
+            else
+              CREATE_ARGS+=(--generate-notes)
+            fi
             if [ "$INPUT_DRAFT" = "true" ]; then
               CREATE_ARGS+=(--draft)
             fi
