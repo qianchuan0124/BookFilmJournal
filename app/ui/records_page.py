@@ -187,6 +187,20 @@ class RecordsPage(QWidget):
         else:
             self._search_timer.start()
 
+    def _is_filtering(self) -> bool:
+        return bool(self.search_text) or (
+            self.media_type == 'book' and self._note_filter != 'all'
+        )
+
+    def _matches_filter(self, row) -> bool:
+        keyword = self.search_text
+        if keyword and keyword not in f"{row['title']} {row['comment']}".lower():
+            return False
+        if self.media_type == 'book' and self._note_filter != 'all':
+            has_notes = self._card_note_count(row) > 0
+            return has_notes if self._note_filter == 'has_notes' else not has_notes
+        return True
+
     def _on_note_filter_changed(self) -> None:
         if self.note_filter_combo is None:
             return
@@ -393,6 +407,7 @@ class RecordsPage(QWidget):
         idx = 0
         for card, _row in cards:
             if only_visible and card.isHidden():
+                card.setVisible(False)
                 continue
             r, c = divmod(idx, cols)
             grid.addWidget(card, r, c)
@@ -404,6 +419,7 @@ class RecordsPage(QWidget):
         """按预算补充卡片，返回仍未创建的条目数。"""
         pending = view['pending']
         keyword = self.search_text
+        filtering = self._is_filtering()
         cols = view.get('cols') or 2
         built = 0
         touched_groups = []
@@ -417,27 +433,27 @@ class RecordsPage(QWidget):
             view['cards'].append(card)
             if entry not in touched_groups:
                 touched_groups.append(entry)
-            if len(entry['cards']) == 1 and not keyword:
+            if len(entry['cards']) == 1 and not filtering:
                 self._set_visible(entry['header'], True)
                 self._set_visible(entry['group'], True)
-            if keyword:
-                matched = keyword in f"{row['title']} {row['comment']}".lower()
-                self._set_visible(card, matched)
-                if matched:
+            if filtering:
+                matched = self._matches_filter(row)
+                card.setVisible(matched)
+                if matched and keyword:
                     card.set_highlight(keyword)
             if not entry['rows']:
                 pending.pop(0)
             built += 1
         for entry in touched_groups:
             rows = self._reflow_group_grid(
-                entry['group'], entry['cards'], cols, only_visible=bool(keyword),
+                entry['group'], entry['cards'], cols, only_visible=filtering,
             )
             self._set_group_rows_height(entry['group'], rows)
         return len(pending)
 
     def _maybe_load_more(self, *_) -> None:
         view = self.current_view
-        if view is None or not view['pending'] or self.search_text:
+        if view is None or not view['pending'] or self._is_filtering():
             return
         bar = self.scroll.verticalScrollBar()
         if bar.maximum() > 0 and bar.value() < bar.maximum() - self._LOAD_MORE_MARGIN:
@@ -785,7 +801,7 @@ class RecordsPage(QWidget):
             for _, _, group_widget, cards, _ in view['groups']:
                 if cols_changed and not group_widget.isHidden():
                     rows = self._reflow_group_grid(
-                        group_widget, cards, cols, only_visible=bool(self.search_text),
+                        group_widget, cards, cols, only_visible=self._is_filtering(),
                     )
                     self._set_group_rows_height(group_widget, rows)
                 else:
