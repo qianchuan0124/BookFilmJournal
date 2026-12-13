@@ -1,0 +1,83 @@
+from __future__ import annotations
+
+from app.apple_books import kind_label as apple_kind_label
+from app.db import Database
+from app.kindle.clippings import kind_label as kindle_kind_label
+from app.words import title_variants
+
+
+def _same_book(book_title: str, title: str) -> bool:
+    """按书名变体（去括号/副标题/版本后缀）判断是否是同一本书。"""
+    expected = set(title_variants(title))
+    if not expected:
+        return True
+    return bool(expected & set(title_variants(book_title)))
+
+
+def load_book_notes(db: Database, local_book_id: int = 0,
+                    title: str = '', asset_id: str = '') -> list[dict]:
+    """合并一本书的 Kindle 与 Apple Books 笔记，按时间倒序。"""
+    items: list[dict] = []
+    if title:
+        for row in db.list_kindle_clippings_for_title(title, limit=100000):
+            # 书名只做包含匹配，再按变体过滤掉「三体 → 三体Ⅱ」这类误命中。
+            if not _same_book(str(row['title'] or ''), title):
+                continue
+            content = str(row['content'] or '').strip()
+            if not content:
+                continue
+            items.append({
+                'id': int(row['id']),
+                'source_key': 'kindle',
+                'source': 'Kindle',
+                'kind': kindle_kind_label(str(row['kind'] or '')),
+                'text': content,
+                'note': '',
+                'date': str(row['added_at'] or ''),
+            })
+    annotations = []
+    if asset_id:
+        annotations = db.list_book_annotations(
+            asset_id=asset_id, only_text=True, limit=100000,
+        )
+    elif int(local_book_id or 0):
+        annotations = db.list_book_annotations(
+            local_book_id=int(local_book_id), only_text=True, limit=100000,
+        )
+    if not annotations and title:
+        annotations = [
+            row for row in db.list_book_annotations(
+                title=title, only_text=True, limit=100000,
+            )
+            if _same_book(str(row['title'] or ''), title)
+        ]
+    for row in annotations:
+        text = str(row['selected_text'] or '').strip()
+        note = str(row['note'] or '').strip()
+        if not text and not note:
+            continue
+        items.append({
+            'id': int(row['id']),
+            'source_key': 'apple',
+            'source': 'Apple Books',
+            'kind': apple_kind_label(str(row['kind'] or '')),
+            'text': text,
+            'note': note,
+            'date': str(row['created_at'] or ''),
+        })
+    # 跨来源只合并正文和笔记都完全相同的条目；同一来源内的重复划线仍然保留。
+    grouped: dict[tuple[str, str], list[dict]] = {}
+    for item in items:
+        key = (item['text'].strip(), item['note'].strip())
+        grouped.setdefault(key, []).append(item)
+    deduped: list[dict] = []
+    for group in grouped.values():
+        apple = [item for item in group if item.get('source_key') == 'apple']
+        deduped.extend(apple if apple else group)
+    deduped.sort(key=lambda item: item.get('date') or '', reverse=True)
+    return deduped
+
+
+def count_book_notes(db: Database, local_book_id: int = 0, title: str = '') -> int:
+    # 复用合并/去重后的结果，避免 Apple 与 Kindle 的完全相同划线重复计数。
+    return len(load_book_notes(db, local_book_id, title))

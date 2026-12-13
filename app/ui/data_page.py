@@ -69,6 +69,7 @@ from app.profile import (
     save_custom_avatar,
 )
 from app.ui.dialogs import CalibreInstallDialog, SnapshotPickerDialog, WordCountDialog
+from app.ui.annotation_conflicts_dialog import show_annotation_conflicts
 from app.ui.scroll_area import SmoothScrollArea
 from app.ui.styles import primary_button
 from app.words import find_calibre, format_word_count
@@ -338,7 +339,7 @@ class DataPage(QWidget):
         sync_layout.setSpacing(10)
         sync_layout.addWidget(BodyLabel('云同步（iCloud / OneDrive）', sync_card))
         sync_hint = CaptionLabel(
-            '快照经 iCloud 云盘或 OneDrive 同步，不含登录状态与封面图片。',
+            '快照经 iCloud 云盘或 OneDrive 同步，不含登录状态与封面图片；图书笔记随备份/恢复自动合并。',
             sync_card,)
         sync_hint.setWordWrap(True)
         sync_hint.setTextColor('#5f6b7a', '#8d95a5')
@@ -395,6 +396,10 @@ class DataPage(QWidget):
         self.sync_restore_button = PushButton(FluentIcon.CLOUD_DOWNLOAD, '检查并恢复', sync_card)
         self.sync_restore_button.clicked.connect(self.restore_from_sync)
         sync_row.addWidget(self.sync_restore_button)
+        self.conflict_button = PushButton(FluentIcon.EDIT, '笔记冲突', sync_card)
+        self.conflict_button.clicked.connect(self._open_conflicts)
+        self.conflict_button.setEnabled(False)
+        sync_row.addWidget(self.conflict_button)
         sync_row.addStretch(1)
         sync_layout.addLayout(sync_row)
 
@@ -672,7 +677,15 @@ class DataPage(QWidget):
                         position=InfoBarPosition.TOP, duration=4000)
 
     def _on_theme_switch(self, checked: bool) -> None:
-        setTheme(Theme.LIGHT if checked else Theme.DARK, lazy=True)
+        win = self.window()
+        if hasattr(win, 'switch_theme'):
+            origin = None
+            sender = self.sender()
+            if sender is not None and hasattr(sender, 'mapTo') and hasattr(sender, 'rect'):
+                origin = sender.mapTo(win, sender.rect().center())
+            win.switch_theme(bool(checked), origin=origin)
+        else:
+            setTheme(Theme.LIGHT if checked else Theme.DARK, lazy=True)
         self.db.set_setting('theme', 'light' if checked else 'dark')
 
     def mark_dirty(self) -> None:
@@ -855,7 +868,29 @@ class DataPage(QWidget):
             InfoBar.info('无需补全', '本机封面与页数都是完整的。', parent=self,
                          position=InfoBarPosition.TOP, duration=4000)
 
+    def _refresh_conflict_button(self) -> None:
+        conflicts = self.db.count_book_annotation_conflicts()
+        self.conflict_button.setText(
+            f'笔记冲突 ({conflicts})' if conflicts else '笔记冲突'
+        )
+        self.conflict_button.setEnabled(bool(conflicts))
+        self.conflict_button.setToolTip(
+            f'{conflicts} 条待处理冲突' if conflicts else '当前没有笔记冲突'
+        )
+
+    def refresh_conflict_state(self) -> None:
+        """只刷新冲突按钮，避免导入后为了更新按钮去重读整个同步状态。"""
+        self._refresh_conflict_button()
+
+    def _open_conflicts(self) -> None:
+        self._show_conflicts()
+
+    def _show_conflicts(self) -> None:
+        show_annotation_conflicts(self.db, self.window())
+        self._refresh_conflict_button()
+
     def refresh_sync(self) -> None:
+        self._refresh_conflict_button()
         try:
             info = check_sync(self.db)
         except Exception as exc:
@@ -892,6 +927,9 @@ class DataPage(QWidget):
                 device_text = str(manifest.get('device', '未知设备')).removesuffix('.local')
                 if manifest.get('platform'):
                     device_text += f' · {manifest["platform"]}'
+                notes_count = counts.get('book_annotations', 0)
+                if notes_count:
+                    records_text += f' · 笔记 {notes_count} 条'
                 lines.append(f'{created} · {device_text} · {records_text}{compared}')
         elif info['folder'] and Path(info['folder']).is_dir():
             lines.append('还没有备份，点「立即备份」创建第一份')
@@ -947,9 +985,16 @@ class DataPage(QWidget):
         counts = result.get('counts') or {}
         InfoBar.success(
             '已自动同步',
-            f"已从云端最新快照恢复 {counts.get('records', 0)} 条记录。",
+            f"已从云端最新快照恢复 {counts.get('records', 0)} 条记录，"
+            f"笔记 {result.get('notes', 0)} 条。",
             parent=self, position=InfoBarPosition.TOP, duration=6000,
         )
+        if result.get('notes_error'):
+            InfoBar.warning(
+                '笔记合并未完成', str(result['notes_error']), parent=self,
+                position=InfoBarPosition.TOP, duration=7000,
+            )
+        QTimer.singleShot(0, self._show_conflicts)
 
     def backup_to_sync(self) -> None:
         try:
@@ -966,20 +1011,44 @@ class DataPage(QWidget):
                           position=InfoBarPosition.TOP, duration=6000)
             return
         if result.get('skipped'):
-            InfoBar.info(
-                '无需备份',
-                '数据库没有新的改动，已跳过；同步目录里保留着之前备份的快照。',
-                parent=self, position=InfoBarPosition.TOP, duration=6000,
-            )
+            if result.get('notes_changed'):
+                InfoBar.success(
+                    '笔记已备份',
+                    f"数据库无变化；已更新同步目录中的笔记（{result.get('notes', 0)} 条）。",
+                    parent=self, position=InfoBarPosition.TOP, duration=6000,
+                )
+            elif result.get('notes', 0):
+                InfoBar.success(
+                    '笔记已是最新',
+                    f"数据库无变化；同步目录中的 {result.get('notes', 0)} 条笔记已经是最新。",
+                    parent=self, position=InfoBarPosition.TOP, duration=6000,
+                )
+            else:
+                InfoBar.info(
+                    '无需备份',
+                    '数据库和笔记都没有新的改动，已跳过；同步目录里保留着之前备份的快照。',
+                    parent=self, position=InfoBarPosition.TOP, duration=6000,
+                )
+            if result.get('notes_error'):
+                InfoBar.warning(
+                    '笔记备份未完成', str(result['notes_error']), parent=self,
+                    position=InfoBarPosition.TOP, duration=7000,
+                )
             self.refresh_sync()
             return
         counts = result.get('counts') or {}
         InfoBar.success(
             '已备份到同步目录',
             f"快照 {result['snapshot']} · 记录 {counts.get('records', 0)} 条"
-            f" · 计划 {counts.get('plan_items', 0)} 条",
+            f" · 计划 {counts.get('plan_items', 0)} 条"
+            f" · 笔记 {result.get('notes', 0)} 条",
             parent=self, position=InfoBarPosition.TOP, duration=6000,
         )
+        if result.get('notes_error'):
+            InfoBar.warning(
+                '笔记备份未完成', str(result['notes_error']), parent=self,
+                position=InfoBarPosition.TOP, duration=7000,
+            )
         self.refresh_sync()
 
     def restore_from_sync(self) -> None:
@@ -1027,10 +1096,17 @@ class DataPage(QWidget):
         restored = result.get('counts') or {}
         InfoBar.success(
             '恢复完成',
-            f"已恢复 {restored.get('records', 0)} 条记录；旧数据库备份在 {result['local_backup']}",
+            f"已恢复 {restored.get('records', 0)} 条记录，本地笔记 {result.get('notes', 0)} 条；"
+            f"旧数据库备份在 {result['local_backup']}",
             parent=self, position=InfoBarPosition.TOP, duration=8000,
         )
+        if result.get('notes_error'):
+            InfoBar.warning(
+                '笔记合并未完成', str(result['notes_error']), parent=self,
+                position=InfoBarPosition.TOP, duration=7000,
+            )
         self.auto_backfill(restored=True)
+        QTimer.singleShot(0, self._show_conflicts)
 
     def open_data_dir(self) -> None:
         ROOT.mkdir(parents=True, exist_ok=True)

@@ -11,7 +11,7 @@ from qfluentwidgets import (
 from app.config import MEDIA_LABELS, MEDIA_NOUNS, READ_LABELS
 from app.db import Database
 from app.kindle.library import LocalLibrary, format_size
-from app.ui.record_card import _cover_pixmap
+from app.ui.record_card import _cover_bg_color, _cover_pixmap
 from app.ui.scroll_area import SmoothScrollArea
 from app.ui.styles import surface_style, primary_button
 
@@ -44,7 +44,7 @@ class RecycleRow(QFrame):
         cover.setFixedSize(48, 68)
         cover.setAlignment(Qt.AlignCenter)
         cover.setPixmap(_cover_pixmap(cover_path or '', 48, 68, fill=True))
-        cover.setStyleSheet('background:#0f131b; border-radius:5px;')
+        cover.setStyleSheet(f'background:{_cover_bg_color()}; border-radius:5px;')
         layout.addWidget(cover)
 
         info = QVBoxLayout()

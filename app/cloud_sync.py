@@ -48,7 +48,7 @@ COUNT_TABLES = (
     'records', 'doulists', 'doulist_items', 'plan_folders', 'plan_items',
     'book_words', 'book_meta', 'movie_meta', 'ignored_subjects', 'purged_records',
 )
-LOCAL_ONLY_TABLES = ('local_books', 'kindle_transfers', 'kindle_clippings')
+LOCAL_ONLY_TABLES = ('local_books', 'kindle_transfers', 'kindle_clippings', 'book_annotations', 'book_annotation_conflicts')
 
 # 只属于当前设备的设置：不写进快照，恢复时保留本机值。
 LOCAL_SETTING_KEYS = (
@@ -74,6 +74,8 @@ LOCAL_SETTING_KEYS = (
     'kindle_smtp_receiver',
     'kindle_smtp_ssl',
     'kindle_smtp_password_dpapi',
+    'apple_annotations_path',
+    'apple_library_path',
 )
 # 恢复时会用本机值覆盖回去：这些一旦丢了两端都不好恢复，或纯属本机偏好。
 PRESERVE_ON_RESTORE = (
@@ -83,6 +85,7 @@ PRESERVE_ON_RESTORE = (
     'kindle_smtp_host', 'kindle_smtp_port', 'kindle_smtp_user',
     'kindle_smtp_sender', 'kindle_smtp_receiver', 'kindle_smtp_ssl',
     'kindle_smtp_password_dpapi',
+    'apple_annotations_path', 'apple_library_path',
 )
 
 SETTING_DIR = 'cloud_sync_dir'
@@ -247,6 +250,25 @@ def _media_counts(conn: sqlite3.Connection) -> dict[str, int]:
     return result
 
 
+def _notes_count(conn: sqlite3.Connection) -> int:
+    """可读笔记总数：Apple 有正文/笔记的标注 + Kindle 有正文的标注。"""
+    total = 0
+    try:
+        total += int(conn.execute(
+            "SELECT COUNT(*) FROM book_annotations"
+            " WHERE deleted_at='' AND (selected_text<>'' OR note<>'')"
+        ).fetchone()[0])
+    except sqlite3.Error:
+        pass
+    try:
+        total += int(conn.execute(
+            "SELECT COUNT(*) FROM kindle_clippings WHERE content<>''"
+        ).fetchone()[0])
+    except sqlite3.Error:
+        pass
+    return total
+
+
 def _records_updated(conn: sqlite3.Connection) -> str:
     try:
         return str(conn.execute(
@@ -397,6 +419,32 @@ def _remember_device(folder: Path) -> None:
             pass
 
 
+def _sidecar_notes_count(path: Path) -> Optional[int]:
+    """只取侧车里的笔记数量，避免为一个大 JSON（含封面 base64）做完整解析。"""
+    pattern = re.compile(rb'"bookAnnotations"\s*:\s*(\d+)')
+    try:
+        size = path.stat().st_size
+        with open(path, 'rb') as handle:
+            handle.seek(max(0, size - 64 * 1024))
+            tail = handle.read()
+    except OSError:
+        return None
+    match = pattern.search(tail)
+    if match is None:
+        # 键不在尾部（旧格式/其他写入方）时再扫整个文件，但仍不解析 JSON。
+        try:
+            tail = path.read_bytes()
+        except OSError:
+            return None
+        match = pattern.search(tail)
+    if match is None:
+        return None
+    try:
+        return int(match.group(1))
+    except (TypeError, ValueError):
+        return None
+
+
 def list_snapshots(folder: Optional[Path]) -> list[dict]:
     """列出同步目录里的全部快照，按时间从新到旧，供用户选择恢复哪一份。"""
     if folder is None or not folder.is_dir():
@@ -443,6 +491,11 @@ def list_snapshots(folder: Optional[Path]) -> list[dict]:
                     conn.close()
             except sqlite3.Error:
                 counts = None
+            sidecar = path.with_name(path.name + '.ios.json')
+            if counts is not None and sidecar.is_file():
+                notes = _sidecar_notes_count(sidecar)
+                if notes is not None:
+                    counts['book_annotations'] = notes
         items.append({
             'snapshot': name,
             'tag': info['tag'],
@@ -1203,19 +1256,73 @@ def create_snapshot(db, force: bool = False, kind: str = KIND_MANUAL) -> dict:
     if folder is None:
         raise SyncError('没有可用的同步目录，请先在设置中开启 iCloud 云盘或选择目录。')
 
+    # 先导出本机 notes：必要时会从本机旧文件补回丢失的笔记，这样后面统计
+    # 的笔记数量与清单/侧车保持一致，也不会在生成快照后才发现笔记变了。
+    notes = 0
+    notes_changed = False
+    notes_error = ''
+    try:
+        from app import note_sync
+        notes_info = note_sync.export_local_notes(db, folder)
+        notes = int(notes_info.get('count', 0))
+        notes_changed = bool(notes_info.get('changed'))
+    except Exception as exc:
+        notes_error = str(exc)
+
     current_state = state_id(db.path)
     if not force and db.get_setting(SETTING_LAST_STATE) == current_state:
         latest = load_manifest(folder)
         # 最新快照被 iCloud 驱逐、只剩占位文件时也算已备份：这里若重做一份会把
         # 清单指向本机旧数据，其他设备下次同步就会把这份旧的当成「最新」。
         if latest and _snapshot_present(folder, latest.get('snapshot') or ''):
-            return {
-                'skipped': True,
-                'folder': str(folder),
-                'snapshot': latest.get('snapshot', ''),
-                'created_at': latest.get('created_at', ''),
-                'counts': latest.get('counts', {}),
-            }
+            # 最新快照不一定来自本机：不能拿本机可能较旧的库覆盖其他设备的
+            # 新快照，否则对方下次自动恢复会退回到旧数据。
+            own_snapshot = str(latest.get('tag') or '') == _device_tag()
+            if not notes_changed:
+                current_counts = latest.get('counts') if latest else {}
+                old_notes = current_counts.get('book_annotations') if isinstance(current_counts, dict) else None
+                if own_snapshot and notes_error == '' and latest and old_notes != notes:
+                    try:
+                        counts = latest.get('counts')
+                        if not isinstance(counts, dict):
+                            counts = {}
+                            latest['counts'] = counts
+                        counts['book_annotations'] = notes
+                        _write_manifest(folder, latest)
+                        snapshot_name = str(latest.get('snapshot') or '')
+                        sidecar = folder / f'{snapshot_name}.ios.json'
+                        if snapshot_name and sidecar.is_file():
+                            data = json.loads(sidecar.read_text(encoding='utf-8'))
+                            if isinstance(data, dict):
+                                data['bookAnnotations'] = notes
+                                _write_sidecar(folder / snapshot_name, data)
+                    except (OSError, ValueError, TypeError):
+                        pass
+                return {
+                    'skipped': True,
+                    'folder': str(folder),
+                    'snapshot': latest.get('snapshot', ''),
+                    'created_at': latest.get('created_at', ''),
+                    'counts': latest.get('counts', {}),
+                    'notes': notes,
+                    'notes_changed': notes_changed,
+                    'notes_error': notes_error,
+                }
+            if not own_snapshot:
+                # 只有笔记变了、且云端最新快照来自其他设备：本机数据没有变化，
+                # 只同步 notes 文件即可，不生成会覆盖别人快照的旧库备份。
+                return {
+                    'skipped': True,
+                    'folder': str(folder),
+                    'snapshot': latest.get('snapshot', ''),
+                    'created_at': latest.get('created_at', ''),
+                    'counts': latest.get('counts', {}),
+                    'notes': notes,
+                    'notes_changed': notes_changed,
+                    'notes_error': notes_error,
+                }
+            # 笔记内容有变化且最新快照是本机的：生成一份本机快照，
+            # 让「最新快照」也带着这次的笔记时间，避免用户误以为没有备份。
 
     name = _unique_snapshot_name(folder, kind)
     final = folder / name
@@ -1241,8 +1348,10 @@ def create_snapshot(db, force: bool = False, kind: str = KIND_MANUAL) -> dict:
         media = _media_counts(target)
         counts['records_movie'] = media['movie']
         counts['records_book'] = media['book']
+        counts['book_annotations'] = _notes_count(source)
         last_updated = _records_updated(target)
         sidecar = _collect_sidecar(target)
+        sidecar['bookAnnotations'] = counts.get('book_annotations', 0)
     finally:
         target.close()
         source.close()
@@ -1278,7 +1387,11 @@ def create_snapshot(db, force: bool = False, kind: str = KIND_MANUAL) -> dict:
     db.set_setting(SETTING_LAST_STATE, current_state)
     db.set_setting(SETTING_LAST_TIME, manifest['created_at'])
     db.set_setting(SETTING_LAST_SNAPSHOT, name)
-    return {'skipped': False, 'folder': str(folder), **manifest}
+    return {
+        'skipped': False, 'folder': str(folder), **manifest,
+        'notes': notes, 'notes_changed': notes_changed,
+        'notes_error': notes_error,
+    }
 
 
 def check_sync(db) -> dict:
@@ -1418,6 +1531,10 @@ def restore_snapshot(db, manifest: Optional[dict] = None) -> dict:
     for key, value in preserved.items():
         if value:
             db.set_setting(key, value)
+    # 旧快照可能尚未过滤 Apple Books 的绝对路径；本机没有值时不要接收其他设备的路径。
+    for key in ('apple_annotations_path', 'apple_library_path'):
+        if not preserved.get(key):
+            db.delete_setting(key)
     sync_book_pages(db)
     sync_movie_durations(db)
     _restore_ios_compatibility(db, path)
@@ -1431,6 +1548,21 @@ def restore_snapshot(db, manifest: Optional[dict] = None) -> dict:
     db.fill_item_covers_from_records()
     _preserve_ios_markers(db, path, local_backup)
     _strip_snapshot_meta(db)
+    notes = 0
+    notes_error = ''
+    try:
+        from app import note_sync
+    except Exception as exc:  # 导入失败时仍要完成主数据恢复
+        note_sync = None
+        notes_error = str(exc)
+    if note_sync is not None:
+        # sync_notes 会先读完所有设备文件再写本机文件：不能先导出本机文件，
+        # 否则重装/换库后会拿空文件覆盖同设备之前的 notes。
+        try:
+            notes_result = note_sync.sync_notes(db, folder)
+            notes = int(notes_result.get('local_notes', 0))
+        except Exception as exc:
+            notes_error = str(exc)
     state = state_id(db.path)
     db.set_setting(SETTING_LAST_STATE, state)
     db.set_setting(SETTING_LAST_TIME, _now_text())
@@ -1439,6 +1571,8 @@ def restore_snapshot(db, manifest: Optional[dict] = None) -> dict:
         'manifest': manifest,
         'counts': info['counts'],
         'local_backup': str(local_backup),
+        'notes': notes,
+        'notes_error': notes_error,
     }
 
 
@@ -1451,6 +1585,7 @@ def db_overview(db) -> dict:
             media = _media_counts(conn)
             counts['records_movie'] = media['movie']
             counts['records_book'] = media['book']
+            counts['book_annotations'] = _notes_count(conn)
             return {'counts': counts, 'records_updated': _records_updated(conn)}
         finally:
             conn.close()

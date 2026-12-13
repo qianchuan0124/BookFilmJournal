@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -19,6 +20,8 @@ from qfluentwidgets import (
     TransparentToolButton, isDarkTheme,
 )
 
+from app.apple_books import default_database_paths, import_annotations
+from app.book_notes import count_book_notes
 from app.db import Database
 from app.kindle.device import (
     KindleDeviceInfo, KindleDeviceWatcher, auto_detection_supported,
@@ -34,7 +37,11 @@ from app.kindle.workers import (
     BatchEmailWorker, BatchOptimizeWorker, BatchSendWorker, CalibreMetadataWorker,
     EmailWorker, ImportWorker, OptimizeWorker, PreviewWorker, ScanWorker,
 )
+from app.ui.annotation_conflicts_dialog import show_annotation_conflicts
+from app.ui.apple_books_import_dialog import AppleBooksImportDialog
+from app.ui.all_book_notes_dialog import AllBookNotesDialog
 from app.ui.auto_rules_dialog import AutoRulesDialog
+from app.ui.book_notes_dialog import BookNotesDialog
 from app.ui.batch_edit_dialog import BatchEditBooksDialog
 from app.ui.calibre_import_dialog import CalibreImportDialog
 from app.ui.device_library_dialog import DeviceLibraryDialog
@@ -319,10 +326,16 @@ class KindlePage(QWidget):
         self.scan_action.triggered.connect(self._scan_directory)
         self.calibre_action = Action(FluentIcon.LIBRARY, '从 Calibre 补全元数据', self)
         self.calibre_action.triggered.connect(self._import_calibre_metadata)
+        self.apple_notes_action = Action(FluentIcon.DOCUMENT, '导入 Apple Books 笔记', self)
+        self.apple_notes_action.triggered.connect(self._import_apple_notes)
+        self.all_notes_action = Action(FluentIcon.DOCUMENT, '全部图书笔记', self)
+        self.all_notes_action.triggered.connect(self._open_all_book_notes)
         self.open_library_action = Action(FluentIcon.VIEW, '打开书库文件夹', self)
         self.open_library_action.triggered.connect(self._open_library)
         self.more_import_menu.addAction(self.scan_action)
         self.more_import_menu.addAction(self.calibre_action)
+        self.more_import_menu.addAction(self.apple_notes_action)
+        self.more_import_menu.addAction(self.all_notes_action)
         self.more_import_menu.addSeparator()
         self.more_import_menu.addAction(self.open_library_action)
         self.more_import_button.setMenu(self.more_import_menu)
@@ -681,7 +694,7 @@ class KindlePage(QWidget):
         self.open_button.clicked.connect(self._open_book)
         manage_row.addWidget(self.open_button, 1)
         self.notes_button = PushButton(FluentIcon.DOCUMENT, '笔记', detail_content)
-        self.notes_button.setToolTip('查看本书从 Kindle 导入的划线、笔记和书签')
+        self.notes_button.setToolTip('查看本书的 Kindle 和 Apple Books 笔记')
         self.notes_button.clicked.connect(self._open_book_clippings)
         manage_row.addWidget(self.notes_button, 1)
         self.delete_button = self._make_icon_button(
@@ -1034,7 +1047,7 @@ class KindlePage(QWidget):
             self.detail_desc.setVisible(False)
         self.meta_container.setVisible(bool(visible_meta or description))
 
-        note_count = self.db.count_kindle_clippings_for_title(title)
+        note_count = count_book_notes(self.db, int(active['id']), title)
         self.notes_button.setText(f'笔记 ({note_count})' if note_count else '笔记')
 
         cover_path = ''
@@ -1099,6 +1112,8 @@ class KindlePage(QWidget):
         self.more_import_button.setEnabled(not self._busy)
         self.scan_action.setEnabled(not self._busy)
         self.calibre_action.setEnabled(not self._busy)
+        self.apple_notes_action.setEnabled(not self._busy)
+        self.all_notes_action.setEnabled(not self._busy)
         self.open_library_action.setEnabled(not self._busy)
         self.refresh_books_button.setEnabled(not self._busy)
         self.optimize_button.setEnabled(not self._busy and optimizable)
@@ -1256,6 +1271,74 @@ class KindlePage(QWidget):
         worker.finished_ok.connect(self._on_scan_done)
         worker.failed.connect(self._on_worker_failed)
         self._start_worker(worker)
+
+    def _open_all_book_notes(self) -> None:
+        dialog = AllBookNotesDialog(self.db, self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+        group = self._current_group()
+        if group:
+            # 全部笔记里可能编辑/删除/绑定过本书笔记，回来刷新计数。
+            self._show_group(group)
+
+    def _import_apple_notes(self) -> None:
+        annotation, library = default_database_paths()
+        if not annotation or not library:
+            dialog = AppleBooksImportDialog(
+                self.db, self.window(), permission_hint=(sys.platform == 'darwin'),
+            )
+            try:
+                if not dialog.exec():
+                    return
+                annotation, library = dialog.annotation_path, dialog.library_path
+            finally:
+                dialog.deleteLater()
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            result = import_annotations(self.db, annotation, library)
+        except Exception as exc:
+            InfoBar.error(
+                '图书笔记导入失败', str(exc), parent=self,
+                position=InfoBarPosition.TOP_RIGHT, duration=7000,
+            )
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._refresh_books()
+        window = self.window()
+        if hasattr(window, 'mark_pages_dirty'):
+            window.mark_pages_dirty('book_page')
+        if hasattr(window, 'refresh_conflict_state'):
+            window.refresh_conflict_state()
+        text = (
+            f'共 {result.get("total", 0)} 条，绑定 {result.get("matched", 0)} 条，'
+            f'新增 {result.get("added", 0)} 条'
+        )
+        if result.get('updated'):
+            text += f'，更新 {result["updated"]} 条'
+        if result.get('skipped'):
+            text += f'，保留本机 {result["skipped"]} 条（未覆盖/已删除）'
+        unbound = len(self.db.list_annotation_assets(only_unbound=True))
+        if unbound:
+            text += f'；还有 {unbound} 本未绑定'
+        if result.get('matched'):
+            InfoBar.success(
+                '图书笔记已导入', text, parent=self,
+                position=InfoBarPosition.TOP_RIGHT, duration=5000,
+            )
+        else:
+            InfoBar.warning(
+                '笔记已读取，但没有匹配到读书记录',
+                text + '。请确认读书记录书名与 Apple Books 一致。',
+                parent=self, position=InfoBarPosition.TOP_RIGHT, duration=7000,
+            )
+        if self.db.count_book_annotation_conflicts():
+            QTimer.singleShot(
+                0,
+                lambda: show_annotation_conflicts(self.db, self.window()),
+            )
 
     def _import_calibre_metadata(self) -> None:
         dialog = CalibreImportDialog(self.window())
@@ -1777,12 +1860,18 @@ class KindlePage(QWidget):
         book = self._current_book()
         if book is None:
             return
-        title = str(book['title'] or '')
-        dialog = KindleClippingsDialog(self.db, self, title_filter=title)
+        dialog = BookNotesDialog(
+            self.db, local_book_id=int(book['id']),
+            title=str(book['title'] or ''), parent=self,
+        )
         try:
             dialog.exec()
         finally:
             dialog.deleteLater()
+        group = self._current_group()
+        if group:
+            # 弹窗里可能编辑/删除了笔记，回到详情时刷新计数。
+            self._show_group(group)
 
     def _open_book(self) -> None:
         book = self._current_book()

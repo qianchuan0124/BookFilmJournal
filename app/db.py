@@ -1,5 +1,6 @@
 import sqlite3
-from datetime import datetime
+import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -211,6 +212,40 @@ CREATE TABLE IF NOT EXISTS kindle_clippings (
     content TEXT NOT NULL DEFAULT '',
     imported_at TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS book_annotation_conflicts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    annotation_id INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT '',
+    source_id TEXT NOT NULL DEFAULT '',
+    asset_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    local_text TEXT NOT NULL DEFAULT '',
+    local_note TEXT NOT NULL DEFAULT '',
+    incoming_text TEXT NOT NULL DEFAULT '',
+    incoming_note TEXT NOT NULL DEFAULT '',
+    detected_at TEXT NOT NULL DEFAULT '',
+    resolved_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS book_annotations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL DEFAULT 'apple_books',
+    source_id TEXT NOT NULL,
+    asset_id TEXT NOT NULL DEFAULT '',
+    record_id INTEGER NOT NULL DEFAULT 0,
+    local_book_id INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL DEFAULT '',
+    authors TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT '',
+    selected_text TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    location TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    modified_at TEXT NOT NULL DEFAULT '',
+    fingerprint TEXT NOT NULL DEFAULT '',
+    imported_at TEXT NOT NULL DEFAULT '',
+    deleted_at TEXT NOT NULL DEFAULT '',
+    UNIQUE(source, source_id)
+);
 '''
 
 INDEXES = '''
@@ -238,6 +273,14 @@ CREATE INDEX IF NOT EXISTS idx_kindle_clippings_title
     ON kindle_clippings(title);
 CREATE INDEX IF NOT EXISTS idx_kindle_clippings_kind
     ON kindle_clippings(kind);
+CREATE INDEX IF NOT EXISTS idx_book_annotations_record
+    ON book_annotations(record_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_book_annotations_local
+    ON book_annotations(local_book_id);
+CREATE INDEX IF NOT EXISTS idx_book_annotations_asset
+    ON book_annotations(asset_id);
+CREATE INDEX IF NOT EXISTS idx_book_annotation_conflicts_open
+    ON book_annotation_conflicts(resolved_at, id DESC);
 '''
 
 PLAN_MIGRATE = '''
@@ -2587,18 +2630,41 @@ class Database:
         skipped = 0
         with self._connect() as conn:
             for entry in entries:
+                fingerprint = str(entry.get('fingerprint') or '')
+                title = str(entry.get('title') or '')
+                kind = str(entry.get('kind') or '')
+                location = str(entry.get('location') or '')
+                if fingerprint:
+                    known = conn.execute(
+                        'SELECT 1 FROM kindle_clippings WHERE fingerprint=? LIMIT 1',
+                        (fingerprint,),
+                    ).fetchone()
+                    if known is not None:
+                        skipped += 1
+                        continue
+                # 笔记被本机编辑后 fingerprint 会变，但位置仍指向同一条划线；
+                # 重新导入 My Clippings 时按位置认领，避免生成本地重复条目。
+                if location:
+                    existing = conn.execute(
+                        'SELECT 1 FROM kindle_clippings'
+                        ' WHERE title=? AND kind=? AND location=? LIMIT 1',
+                        (title, kind, location),
+                    ).fetchone()
+                    if existing is not None:
+                        skipped += 1
+                        continue
                 cursor = conn.execute('''
                     INSERT OR IGNORE INTO kindle_clippings (
                         fingerprint, title, authors, kind, page, location,
                         added_at, content, imported_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ''', (
-                    str(entry.get('fingerprint') or ''),
-                    str(entry.get('title') or ''),
+                    fingerprint,
+                    title,
                     str(entry.get('authors') or ''),
-                    str(entry.get('kind') or ''),
+                    kind,
                     str(entry.get('page') or ''),
-                    str(entry.get('location') or ''),
+                    location,
                     str(entry.get('added_at') or ''),
                     str(entry.get('content') or ''),
                     now,
@@ -2644,3 +2710,399 @@ class Database:
                 (f'%{text}%',),
             ).fetchone()
         return int(row[0] if row else 0)
+
+    def count_readable_kindle_clippings(self) -> int:
+        """有正文的 Kindle 标注/笔记数量（书签正文为空，不计入）。"""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM kindle_clippings WHERE content<>''"
+            ).fetchone()
+        return int(row[0] if row else 0)
+
+    def list_kindle_clippings_for_title(self, title: str,
+                                        limit: int = 1000) -> list[sqlite3.Row]:
+        """按书名取 Kindle 笔记：只匹配书名，不能像全文搜索那样命中正文。"""
+        text = str(title or '').strip()
+        if not text:
+            return []
+        with self._connect() as conn:
+            return conn.execute(
+                'SELECT * FROM kindle_clippings WHERE title LIKE ?'
+                ' ORDER BY id DESC LIMIT ?',
+                (f'%{text}%', int(limit)),
+            ).fetchall()
+
+    def import_book_annotations(self, entries, source: str = 'apple_books',
+                                preserve_existing: bool = False,
+                                make_conflicts: bool = False) -> dict:
+        now = _now()
+        added = 0
+        updated = 0
+        skipped = 0
+        conflicts = []
+        with self._connect() as conn:
+            for entry in entries:
+                source_id = str(entry.get('source_id') or '')
+                if not source_id:
+                    continue
+                existing = conn.execute(
+                    'SELECT id, record_id, local_book_id, deleted_at,'
+                    ' selected_text, note FROM book_annotations'
+                    ' WHERE source=? AND source_id=?',
+                    (str(source), source_id),
+                ).fetchone()
+                record_id = int(entry.get('record_id') or 0)
+                local_book_id = int(entry.get('local_book_id') or 0)
+                incoming_text = str(entry.get('selected_text') or '')
+                incoming_note = str(entry.get('note') or '')
+                if existing is not None and preserve_existing:
+                    if str(existing['deleted_at'] or ''):
+                        skipped += 1
+                        continue
+                    if (
+                        str(existing['selected_text'] or '') != incoming_text
+                        or str(existing['note'] or '') != incoming_note
+                    ):
+                        if make_conflicts:
+                            conflicts.append((
+                                int(existing['id']), str(source), source_id,
+                                str(entry.get('asset_id') or ''),
+                                str(entry.get('title') or ''),
+                                str(existing['selected_text'] or ''),
+                                str(existing['note'] or ''),
+                                incoming_text, incoming_note,
+                            ))
+                        skipped += 1
+                        continue
+                fields = (
+                    str(entry.get('asset_id') or ''),
+                    record_id, local_book_id,
+                    str(entry.get('title') or ''),
+                    str(entry.get('authors') or ''),
+                    str(entry.get('kind') or ''),
+                    incoming_text,
+                    incoming_note,
+                    str(entry.get('location') or ''),
+                    str(entry.get('created_at') or ''),
+                    str(entry.get('modified_at') or ''),
+                    str(entry.get('fingerprint') or ''),
+                    now,
+                )
+                if existing is None:
+                    conn.execute('''
+                        INSERT INTO book_annotations (
+                            source, source_id, asset_id, record_id, local_book_id,
+                            title, authors, kind, selected_text, note, location,
+                            created_at, modified_at, fingerprint, imported_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ''', (str(source), source_id, *fields))
+                    added += 1
+                else:
+                    if not record_id:
+                        record_id = int(existing['record_id'] or 0)
+                    if not local_book_id:
+                        local_book_id = int(existing['local_book_id'] or 0)
+                    conn.execute('''
+                        UPDATE book_annotations SET
+                            asset_id=?, record_id=?, local_book_id=?, title=?,
+                            authors=?, kind=?, selected_text=?, note=?, location=?,
+                            created_at=?, modified_at=?, fingerprint=?,
+                            imported_at=?, deleted_at=''
+                        WHERE id=?
+                    ''', (*fields[:1], record_id, local_book_id, *fields[3:], int(existing['id'])))
+                    updated += 1
+        for args in conflicts:
+            self.add_book_annotation_conflict(*args)
+        return {'added': added, 'updated': updated, 'skipped': skipped}
+
+    @staticmethod
+    def _annotation_where(record_id: int = 0, local_book_id: int = 0,
+                          title: str = '', asset_id: str = '',
+                          empty_asset: bool = False) -> tuple[str, list]:
+        clauses = ["deleted_at=''"]
+        params: list = []
+        if int(record_id or 0):
+            clauses.append('record_id=?')
+            params.append(int(record_id))
+        if int(local_book_id or 0):
+            clauses.append('local_book_id=?')
+            params.append(int(local_book_id))
+        text = str(title or '').strip()
+        if text:
+            clauses.append('title LIKE ?')
+            params.append(f'%{text}%')
+        asset = str(asset_id or '').strip()
+        if asset:
+            clauses.append('asset_id=?')
+            params.append(asset)
+        elif empty_asset:
+            # asset_id 为空表示"没有 asset ID 的笔记"，不能退化成不过滤。
+            clauses.append("asset_id=''")
+        return ' AND '.join(clauses), params
+
+    def book_annotation_tombstones(self) -> set[tuple[str, str]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT source, source_id FROM book_annotations WHERE deleted_at<>''"
+            ).fetchall()
+        return {
+            (str(row['source'] or ''), str(row['source_id'] or ''))
+            for row in rows
+        }
+
+    def count_book_annotations(self, record_id: int = 0, local_book_id: int = 0,
+                               title: str = '', only_text: bool = False,
+                               asset_id: str = '', empty_asset: bool = False) -> int:
+        where, params = self._annotation_where(
+            record_id, local_book_id, title, asset_id, empty_asset,
+        )
+        if only_text:
+            where += " AND (selected_text<>'' OR note<>'')"
+        with self._connect() as conn:
+            row = conn.execute(
+                f'SELECT COUNT(*) FROM book_annotations WHERE {where}', params
+            ).fetchone()
+        return int(row[0] if row else 0)
+
+    def list_book_annotations(self, record_id: int = 0, local_book_id: int = 0,
+                              title: str = '', search: str = '',
+                              limit: int = 2000, only_text: bool = False,
+                              asset_id: str = '',
+                              empty_asset: bool = False) -> list[sqlite3.Row]:
+        where, params = self._annotation_where(
+            record_id, local_book_id, title, asset_id, empty_asset,
+        )
+        if only_text:
+            where += " AND (selected_text<>'' OR note<>'')"
+        text = str(search or '').strip()
+        if text:
+            like = f'%{text}%'
+            where += ' AND (title LIKE ? OR authors LIKE ? OR selected_text LIKE ? OR note LIKE ?)'
+            params.extend([like, like, like, like])
+        params.append(int(limit))
+        with self._connect() as conn:
+            return conn.execute(
+                f'SELECT * FROM book_annotations WHERE {where}'
+                ' ORDER BY created_at DESC, id DESC LIMIT ?', params
+            ).fetchall()
+
+    def list_annotation_assets(self, only_unbound: bool = False,
+                               search: str = '') -> list[sqlite3.Row]:
+        clauses = ["deleted_at=''", "(selected_text<>'' OR note<>'')"]
+        params: list = []
+        if only_unbound:
+            clauses.append('record_id=0 AND local_book_id=0')
+        text = str(search or '').strip()
+        if text:
+            clauses.append('(title LIKE ? OR authors LIKE ? OR asset_id LIKE ?)')
+            like = f'%{text}%'
+            params.extend([like, like, like])
+        with self._connect() as conn:
+            return conn.execute(f'''
+                SELECT asset_id,
+                    MAX(title) AS title,
+                    MAX(authors) AS authors,
+                    COUNT(*) AS note_count,
+                    SUM(CASE WHEN record_id>0 THEN 1 ELSE 0 END) AS record_bound,
+                    SUM(CASE WHEN local_book_id>0 THEN 1 ELSE 0 END) AS local_bound
+                FROM book_annotations
+                WHERE {' AND '.join(clauses)}
+                GROUP BY asset_id
+                ORDER BY title COLLATE NOCASE, asset_id
+            ''', params).fetchall()
+
+    def update_book_annotation(self, annotation_id: int,
+                               selected_text: str = '', note: str = '') -> None:
+        now = _now()
+        with self._connect() as conn:
+            conn.execute(
+                'UPDATE book_annotations SET selected_text=?, note=?, modified_at=?'
+                ' WHERE id=? AND deleted_at=?',
+                (str(selected_text or ''), str(note or ''), now, int(annotation_id), ''),
+            )
+
+    def delete_book_annotation(self, annotation_id: int) -> None:
+        now = _now()
+        with self._connect() as conn:
+            conn.execute(
+                'UPDATE book_annotations SET deleted_at=?, modified_at=?'
+                ' WHERE id=?',
+                (now, now, int(annotation_id)),
+            )
+
+    def add_book_annotation_conflict(self, annotation_id: int, source: str,
+                                     source_id: str, asset_id: str, title: str,
+                                     local_text: str, local_note: str,
+                                     incoming_text: str, incoming_note: str) -> int:
+        with self._connect() as conn:
+            # 同一条本机/远端内容组合只提示一次：未处理时复用原冲突，
+            # 已经处理过（例如用户选了「保留本机」）则不再重复弹窗，
+            # 否则每次重新导入/同步都会把同一个分歧再报一遍。
+            existing = conn.execute('''
+                SELECT id, resolved_at FROM book_annotation_conflicts
+                WHERE annotation_id=? AND local_text=? AND local_note=?
+                  AND incoming_text=? AND incoming_note=?
+                ORDER BY id DESC LIMIT 1
+            ''', (
+                int(annotation_id), str(local_text or ''), str(local_note or ''),
+                str(incoming_text or ''), str(incoming_note or ''),
+            )).fetchone()
+            if existing:
+                return 0 if str(existing['resolved_at'] or '') else int(existing['id'])
+            cursor = conn.execute('''
+                INSERT INTO book_annotation_conflicts (
+                    annotation_id, source, source_id, asset_id, title,
+                    local_text, local_note, incoming_text, incoming_note, detected_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                int(annotation_id), str(source or ''), str(source_id or ''),
+                str(asset_id or ''), str(title or ''), str(local_text or ''),
+                str(local_note or ''), str(incoming_text or ''),
+                str(incoming_note or ''), _now(),
+            ))
+            return int(cursor.lastrowid or 0)
+
+    def book_annotation_conflict_kept_local(self, annotation_id: int,
+                                             local_text: str, local_note: str,
+                                             incoming_text: str,
+                                             incoming_note: str) -> bool:
+        """这条分歧是否已经由用户选择「保留本机」，后续同步不应再覆盖。"""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT resolved_at FROM book_annotation_conflicts"
+                " WHERE annotation_id=? AND local_text=? AND local_note=?"
+                " AND incoming_text=? AND incoming_note=?"
+                " ORDER BY id DESC LIMIT 1",
+                (
+                    int(annotation_id), str(local_text or ''),
+                    str(local_note or ''), str(incoming_text or ''),
+                    str(incoming_note or ''),
+                ),
+            ).fetchone()
+            if row is None or not str(row['resolved_at'] or ''):
+                return False
+            current = conn.execute(
+                'SELECT selected_text, note FROM book_annotations WHERE id=?',
+                (int(annotation_id),),
+            ).fetchone()
+            return (
+                current is not None
+                and str(current['selected_text'] or '') == str(local_text or '')
+                and str(current['note'] or '') == str(local_note or '')
+            )
+
+    def count_book_annotation_conflicts(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM book_annotation_conflicts WHERE resolved_at=''"
+            ).fetchone()
+        return int(row[0] if row else 0)
+
+    def list_book_annotation_conflicts(self, limit: int = 200) -> list[sqlite3.Row]:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM book_annotation_conflicts WHERE resolved_at=''"
+                ' ORDER BY id DESC LIMIT ?', (int(limit),),
+            ).fetchall()
+
+    def resolve_book_annotation_conflict(self, conflict_id: int,
+                                         keep_local: bool,
+                                         keep_both: bool = False) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                'SELECT * FROM book_annotation_conflicts WHERE id=?',
+                (int(conflict_id),),
+            ).fetchone()
+            if row is None or row['resolved_at']:
+                return False
+            annotation_id = int(row['annotation_id'])
+            if keep_both:
+                current = conn.execute(
+                    'SELECT * FROM book_annotations WHERE id=?',
+                    (annotation_id,),
+                ).fetchone()
+                if current is not None:
+                    # 冲突 ID 只在本机自增，多台设备很可能重号；副本用随机后缀，
+                    # 避免合并到其他设备时与已有副本撞 UNIQUE(source, source_id)。
+                    suffix = uuid.uuid4().hex[:12]
+                    source_id = f"{current['source_id']}#conflict-{suffix}"
+                    fingerprint = f"{current['fingerprint']}#conflict-{suffix}"
+                    conn.execute('''
+                        INSERT INTO book_annotations (
+                            source, source_id, asset_id, record_id, local_book_id,
+                            title, authors, kind, selected_text, note, location,
+                            created_at, modified_at, fingerprint, imported_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ''', (
+                        str(current['source'] or ''), source_id,
+                        str(current['asset_id'] or ''), int(current['record_id'] or 0),
+                        int(current['local_book_id'] or 0),
+                        str(current['title'] or ''), str(current['authors'] or ''),
+                        str(current['kind'] or ''), str(row['local_text'] or ''),
+                        str(row['local_note'] or ''), str(current['location'] or ''),
+                        str(current['created_at'] or ''), _now(), fingerprint, _now(),
+                    ))
+            elif keep_local:
+                conn.execute(
+                    'UPDATE book_annotations SET selected_text=?, note=?, modified_at=?'
+                    ' WHERE id=?',
+                    (str(row['local_text'] or ''), str(row['local_note'] or ''),
+                     _now(), annotation_id),
+                )
+            else:
+                # Apple 重新导入会保留本机版本并记录冲突，此时“采用远端”必须把
+                # 远端内容真正写回，不能假设同步流程已经提前覆盖过。
+                conn.execute(
+                    'UPDATE book_annotations SET selected_text=?, note=?, modified_at=?'
+                    ' WHERE id=?',
+                    (str(row['incoming_text'] or ''), str(row['incoming_note'] or ''),
+                     _now(), annotation_id),
+                )
+            if keep_both:
+                # 两个都保留时当前行统一落到远端，本机旧版本作为副本留下。
+                conn.execute(
+                    'UPDATE book_annotations SET selected_text=?, note=?, modified_at=?'
+                    ' WHERE id=?',
+                    (str(row['incoming_text'] or ''), str(row['incoming_note'] or ''),
+                     _now(), annotation_id),
+                )
+            conn.execute(
+                'UPDATE book_annotation_conflicts SET resolved_at=? WHERE id=?',
+                (_now(), int(conflict_id)),
+            )
+        return True
+
+    def prune_resolved_book_annotation_conflicts(self, days: int = 30) -> int:
+        cutoff = (
+            datetime.now().astimezone() - timedelta(days=max(1, int(days)))
+        ).isoformat(timespec='seconds')
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "DELETE FROM book_annotation_conflicts"
+                " WHERE resolved_at<>'' AND resolved_at<?",
+                (cutoff,),
+            )
+            return int(cursor.rowcount or 0)
+
+    def update_kindle_clipping(self, clipping_id: int, content: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                'UPDATE kindle_clippings SET content=?, fingerprint=? WHERE id=?',
+                (str(content or ''), f'edited-{uuid.uuid4().hex}', int(clipping_id)),
+            )
+
+    def delete_kindle_clipping(self, clipping_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute('DELETE FROM kindle_clippings WHERE id=?', (int(clipping_id),))
+
+    def bind_annotation_asset(self, asset_id: str, record_id: int = 0,
+                              local_book_id: int = 0) -> int:
+        if not str(asset_id or '').strip():
+            return 0
+        with self._connect() as conn:
+            cursor = conn.execute(
+                'UPDATE book_annotations SET record_id=?, local_book_id=?'
+                ' WHERE asset_id=? AND deleted_at=?',
+                (int(record_id or 0), int(local_book_id or 0), str(asset_id), ''),
+            )
+            return int(cursor.rowcount or 0)

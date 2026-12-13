@@ -1,4 +1,5 @@
 import calendar as calmod
+import math
 import os
 import re
 import shutil
@@ -23,6 +24,12 @@ from app.poster_wall import generate_poster_wall
 from app.profile import avatar_data_uri, effective_avatar, effective_name
 
 POSTER_MIN_ITEMS = 5
+POSTER_MAX_ITEMS = 80
+
+
+def _comment_length(comment: str) -> int:
+    """去空白后的评论字数（对齐 iOS NativeReportRenderer v31）。"""
+    return len(re.sub(r'\s+', '', comment or ''))
 
 WEEKDAYS = ('周一', '周二', '周三', '周四', '周五', '周六', '周日')
 GENRE_COLORS = ('g0', 'g1', 'g2', 'g3', 'g4', 'g5', 'g6', 'g7')
@@ -49,6 +56,17 @@ class ReportItem:
     duration: Optional[int] = None
     pages: Optional[int] = None
     word_count: int = 0
+
+
+def _rank_score(item: ReportItem) -> float:
+    """加权总分：评分×100 + sqrt(min(2000, 去空白评论字数))×2.0。"""
+    rating = max(0, min(5, int(item.rating or 0)))
+    length = min(2000, _comment_length(item.comment))
+    return rating * 100.0 + math.sqrt(length) * 2.0
+
+
+def _rank_key(item: ReportItem) -> tuple[float, str]:
+    return (_rank_score(item), item.date or '')
 
 
 def _cover_src(item: ReportItem, report_dir: Path) -> str:
@@ -255,9 +273,9 @@ def _render_highlights(items: list[ReportItem], scope: str, media_type: str, rep
                 return candidate
         return candidates[0]
 
-    first = distinct(sorted(items, key=lambda x: (x.date, -x.rating)), {featured.record_id})
-    last = distinct(sorted(items, key=lambda x: (x.date, x.rating), reverse=True), {featured.record_id})
-    comments = [item for item in sorted(items, key=lambda x: len(x.comment), reverse=True) if item.comment]
+    first = distinct(sorted(items, key=lambda x: (x.date, -_rank_score(x))), {featured.record_id})
+    last = distinct(sorted(items, key=lambda x: (x.date, _rank_score(x)), reverse=True), {featured.record_id})
+    comments = [item for item in sorted(items, key=lambda x: (_comment_length(x.comment), x.rating, x.date), reverse=True) if _comment_length(item.comment) > 0]
     longest = distinct(comments, {featured.record_id}) if comments else featured
     verb = '读' if media_type == 'book' else '看'
     if scope == 'month':
@@ -296,7 +314,7 @@ def _render_calendar_month(items: list[ReportItem], month: str, report_dir: Path
     for item in items:
         by_day[int(item.date[8:10])].append(item)
     for day_items in by_day.values():
-        day_items.sort(key=lambda x: (-x.rating, x.date))
+        day_items.sort(key=_rank_key, reverse=True)
     busiest_day = max(by_day, key=lambda d: len(by_day[d])) if by_day else 0
     busiest_count = len(by_day[busiest_day]) if by_day else 0
     weekend_count = sum(len(by_day[d]) for d in by_day if (first_weekday + d - 1) % 7 >= 5)
@@ -375,7 +393,11 @@ def _render_decades(items: list[ReportItem], media_type: str) -> str:
 
 
 def _render_quotes(items: list[ReportItem]) -> str:
-    quotes = sorted([item for item in items if item.comment], key=lambda x: len(x.comment), reverse=True)[:6]
+    quotes = sorted(
+        [item for item in items if _comment_length(item.comment) > 0],
+        key=lambda x: (_comment_length(x.comment), x.rating, x.date),
+        reverse=True,
+    )[:5]
     if not quotes:
         return '<p class="panel-empty">还没有短评。</p>'
     cards = ''.join(
@@ -408,7 +430,7 @@ def _render_calendar_year(items: list[ReportItem], year: int, report_dir: Path) 
             except (TypeError, ValueError):
                 continue
         for values in day_items.values():
-            values.sort(key=lambda x: (-x.rating, x.date))
+            values.sort(key=_rank_key, reverse=True)
         first_weekday, days_in_month = calmod.monthrange(year, month)
         cells = ['<div class="mini-day is-blank"></div>' for _ in range(first_weekday)]
         for day in range(1, days_in_month + 1):
@@ -851,7 +873,7 @@ def generate_report(db: Database, media_type: str, scope: str, month: Optional[s
         calendar_title = '观影年历' if media_type == 'movie' else '阅读年历'
         calendar_en = 'Years'
 
-    ranked = sorted(items, key=lambda x: (x.rating, len(x.comment), x.date), reverse=True)
+    ranked = sorted(items, key=_rank_key, reverse=True)
     featured = ranked[0]
     if mode == 'month':
         calendar = _render_calendar_month(items, month_value, report_dir)
@@ -870,15 +892,21 @@ def generate_report(db: Database, media_type: str, scope: str, month: Optional[s
     if len(items) >= POSTER_MIN_ITEMS:
         try:
             wall_path = report_dir / f'{html_path.stem}_wall.jpg'
-            wall_info = generate_poster_wall(ranked, wall_path, theme=theme)
+            wall_items = ranked[:POSTER_MAX_ITEMS]
+            wall_info = generate_poster_wall(wall_items, wall_path, theme=theme)
             rel_path = os.path.relpath(wall_path, report_dir).replace(os.sep, '/')
             stamp = int(wall_path.stat().st_mtime) if wall_path.exists() else 0
             img_src = f'{rel_path}?v={stamp}' if stamp else rel_path
+            note = (
+                f'精选 TOP {len(wall_items)}（共 {len(items)} 条），评分最高的居中高亮展示，其余按评分与短评权重排开。'
+                if len(items) > POSTER_MAX_ITEMS
+                else f'共 {len(items)} 条，评分最高的居中高亮展示，其余按评分与短评权重排开。'
+            )
             poster_wall = (
                 f'<div class="poster-wall-image-wrap"><a href="{e(rel_path)}" target="_blank" rel="noopener">'
                 f'<img class="poster-wall-image" src="{e(img_src)}" alt="整合海报"'
                 f' width="{wall_info["width"]}" height="{wall_info["height"]}"></a></div>'
-                f'<p class="prefs-note">共 {len(items)} 条，评分最高的居中高亮展示，其余按评分分配大小格。</p>'
+                f'<p class="prefs-note">{note}</p>'
             )
             result_wall = str(wall_path)
         except Exception as exc:

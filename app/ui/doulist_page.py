@@ -23,7 +23,7 @@ from app.ui.dialogs import (
     open_record_detail,
 )
 from app.ui.read_stamp import ReadStamp
-from app.ui.record_card import _apply_tone, _cover_pixmap, _elide_to_lines, _text_label
+from app.ui.record_card import _apply_tone, _cover_bg_color, _cover_pixmap, _elide_to_lines, _text_label
 from app.ui.scroll_area import SmoothScrollArea
 from app.ui.segmented import SegmentedSwitch
 from app.ui.styles import progress_style, surface_style, primary_button
@@ -43,7 +43,7 @@ def _count_text(media_type: str, read: int, total: int) -> str:
 
 def _placeholder_pixmap(width: int, height: int) -> QPixmap:
     canvas = QPixmap(width, height)
-    canvas.fill(QColor('#0f131b'))
+    canvas.fill(QColor(_cover_bg_color()))
     painter = QPainter(canvas)
     painter.setRenderHint(QPainter.Antialiasing)
     painter.setPen(QColor('#5d6474'))
@@ -90,7 +90,7 @@ class DoulistListCard(QFrame):
         collage = QLabel(self)
         collage.setFixedSize(194, 272)
         collage.setPixmap(_doulist_cover_pixmap(items, 194, 272))
-        collage.setStyleSheet('background:#0f131b; border-radius:7px;')
+        collage.setStyleSheet(f'background:{_cover_bg_color()}; border-radius:7px;')
         layout.addWidget(collage)
         title = _text_label(self, '', size=14, weight=QFont.Weight.DemiBold, tone='title')
         title.setWordWrap(True)
@@ -189,7 +189,7 @@ class DoulistDetailRow(QFrame):
         cover.setFixedSize(86, 122)
         cover.setAlignment(Qt.AlignCenter)
         cover.setPixmap(_cover_pixmap(item['cover_path'] or '', 86, 122, fill=True))
-        cover.setStyleSheet('background:#0f131b; border-radius:6px;')
+        cover.setStyleSheet(f'background:{_cover_bg_color()}; border-radius:6px;')
         layout.addWidget(cover)
 
         info = QVBoxLayout()

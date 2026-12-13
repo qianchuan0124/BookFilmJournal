@@ -228,6 +228,38 @@ class PosterWallAndReportsTests(unittest.TestCase):
                 dist = math.hypot(c1[0] - c2[0], c1[1] - c2[1])
                 self.assertGreater(dist, min(w, h) * 0.5)
 
+    def test_rank_score_and_quotes_align_with_ios_v31(self) -> None:
+        from app.reports import ReportItem, _rank_key, _rank_score, _render_quotes
+
+        star5_empty = ReportItem(1, '1', '五星无评', '', 5, '2026-01-01', '', '', '')
+        star4_long = ReportItem(2, '2', '四星长评', '', 4, '2026-12-31', '评' * 2500, '', '')
+        star5_short = ReportItem(3, '3', '五星短评', '', 5, '2026-01-02', '  很 棒  ', '', '')
+        star5_cap_a = ReportItem(4, '4', '五星满额A', '', 5, '2026-02-01', '字' * 2000, '', '')
+        star5_cap_b = ReportItem(5, '5', '五星满额B', '', 5, '2026-03-01', '字' * 3000, '', '')
+        blank_comment = ReportItem(6, '6', '空白评论', '', 5, '2026-05-01', '   \n\t  ', '', '')
+        mid_comment = ReportItem(7, '7', '中等短评', '', 3, '2026-04-01', '不错' * 50, '', '')
+        tiny_comment = ReportItem(8, '8', '极短评论', '', 5, '2026-04-02', '好', '', '')
+
+        self.assertGreater(_rank_score(star5_empty), _rank_score(star4_long))
+        self.assertAlmostEqual(_rank_score(star4_long), 400.0 + (2000 ** 0.5) * 2.0, places=5)
+        self.assertEqual(_rank_score(star5_cap_a), _rank_score(star5_cap_b))
+
+        ranked = sorted(
+            [star5_empty, star4_long, star5_short, star5_cap_a, star5_cap_b],
+            key=_rank_key,
+            reverse=True,
+        )
+        self.assertEqual([x.title for x in ranked], ['五星满额B', '五星满额A', '五星短评', '五星无评', '四星长评'])
+
+        quotes_html = _render_quotes([
+            star5_empty, star4_long, star5_short, star5_cap_a,
+            star5_cap_b, blank_comment, mid_comment, tiny_comment,
+        ])
+        self.assertEqual(quotes_html.count('<article class="quote-card">'), 5)
+        self.assertNotIn('空白评论', quotes_html)
+        self.assertNotIn('五星无评', quotes_html)
+        self.assertNotIn('极短评论', quotes_html)
+
 
 if __name__ == '__main__':
     unittest.main()

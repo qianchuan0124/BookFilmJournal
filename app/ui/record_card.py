@@ -52,14 +52,14 @@ def _elide_to_lines(label, text: str, width: int, max_lines: int, wrap=None) -> 
 
 
 _TONES = {
-    'title': ('#1b1b1b', '#ffffff'),
-    'muted': ('#5f6b7a', '#8d95a5'),
-    'gold': ('#b07c20', '#e5b45f'),
+    'title': ('#1c1917', '#f5f5f4'),
+    'muted': ('#57534e', '#8d95a5'),
+    'gold': ('#a66f14', '#e5b45f'),
 }
 
 
 def _apply_tone(label: QLabel) -> None:
-    """按深浅主题给卡片内的文字上色；用调色板而不是样式表，重建卡片时省下几毫秒。"""
+    """按深浅主题给卡片内的文字上色；颜色未变时跳过重复 setStyleSheet 避免切换卡顿。"""
     colors = label.property('cardColors')
     if colors:
         light, dark = colors
@@ -68,11 +68,16 @@ def _apply_tone(label: QLabel) -> None:
         if not tone:
             return
         light, dark = _TONES[tone]
-    color = QColor(dark if isDarkTheme() else light)
+    hex_color = dark if isDarkTheme() else light
+    if label.property('appliedToneColor') == hex_color:
+        return
+    label.setProperty('appliedToneColor', hex_color)
+    color = QColor(hex_color)
     palette = label.palette()
     palette.setColor(QPalette.WindowText, color)
     palette.setColor(QPalette.Text, color)
     label.setPalette(palette)
+    label.setStyleSheet(f'color:{hex_color}; background:transparent;')
 
 
 def _text_label(parent, text: str, size: int = 12, weight=QFont.Weight.Normal,
@@ -147,9 +152,13 @@ def _remember_pixmap(key: str, stamp: int, pixmap: QPixmap) -> None:
         _sync_pixmap_cache.pop(next(iter(_sync_pixmap_cache)))
 
 
+def _cover_bg_color() -> str:
+    return '#1c212b' if isDarkTheme() else '#ede9e1'
+
+
 def _empty_pixmap(width: int, height: int) -> QPixmap:
     canvas = QPixmap(width, height)
-    canvas.fill(QColor('#0f131b'))
+    canvas.fill(QColor(_cover_bg_color()))
     return canvas
 
 
@@ -182,7 +191,7 @@ def _render_cover_image(full: Path, width: int, height: int, fill: bool) -> QIma
     mode = Qt.KeepAspectRatioByExpanding if fill else Qt.KeepAspectRatio
     scaled = image.scaled(width, height, mode, Qt.SmoothTransformation)
     canvas = QImage(width, height, QImage.Format_ARGB32_Premultiplied)
-    canvas.fill(QColor('#0f131b'))
+    canvas.fill(QColor(_cover_bg_color()))
     painter = QPainter(canvas)
     painter.drawImage((width - scaled.width()) // 2, (height - scaled.height()) // 2,
                       scaled)
@@ -246,8 +255,9 @@ def _on_cover_ready(key: str, width: int, height: int, image: QImage) -> None:
             pass
 
 
-def request_cover(path: str, width: int, height: int, fill, callback) -> None:
-    """异步获取封面缩略图；先返回占位图，解码完成后回调。"""
+def request_cover(path: str, width: int, height: int, fill, callback,
+                  prefer_sync: bool = False) -> None:
+    """异步获取封面缩略图；命中内存或磁盘缩略图时同步返回，避免切页首帧闪黑框。"""
     if not path:
         callback(_empty_pixmap(width, height))
         return
@@ -262,6 +272,29 @@ def request_cover(path: str, width: int, height: int, fill, callback) -> None:
     if cached is not None:
         _pixmap_cache.move_to_end(key)
         callback(cached)
+        return
+    # 磁盘缩略图已存在时同步直读（194x272 JPEG <0.3ms），避免切页首帧先闪黑框再出图。
+    thumb = _thumb_path(full, width, height, bool(fill))
+    try:
+        if thumb.exists() and thumb.stat().st_mtime_ns >= full.stat().st_mtime_ns:
+            thumb_pixmap = QPixmap(str(thumb))
+            if not thumb_pixmap.isNull():
+                _pixmap_cache[key] = thumb_pixmap
+                _pixmap_cache.move_to_end(key)
+                while len(_pixmap_cache) > _PIXMAP_CACHE_LIMIT:
+                    _pixmap_cache.popitem(last=False)
+                callback(thumb_pixmap)
+                return
+    except OSError:
+        pass
+    if prefer_sync:
+        image = _render_cover_image(full, width, height, bool(fill))
+        pixmap = _empty_pixmap(width, height) if image.isNull() else QPixmap.fromImage(image)
+        _pixmap_cache[key] = pixmap
+        _pixmap_cache.move_to_end(key)
+        while len(_pixmap_cache) > _PIXMAP_CACHE_LIMIT:
+            _pixmap_cache.popitem(last=False)
+        callback(pixmap)
         return
     callbacks = _pending_requests.setdefault(key, [])
     callbacks.append(callback)
@@ -293,6 +326,7 @@ def _scaled_cover(full_path: str, width: int, height: int, fill: bool,
 
 
 class RecordCard(CardWidget):
+    """横向图文手账卡片：左侧封面，右侧标题/日期/评分/元信息/短评/快捷操作。"""
     edit_requested = Signal(int)
     plan_requested = Signal(int)
     detail_requested = Signal(int)
@@ -300,166 +334,252 @@ class RecordCard(CardWidget):
     delete_requested = Signal(int)
     cover_requested = Signal(int)
 
-    def __init__(self, record, parent=None, highlight: str = ''):
+    COVER_W = 96
+    COVER_H = 136
+    CARD_H = 160
+
+    def __init__(self, record, parent=None, highlight: str = '',
+                 sync_cover: bool = False, note_count: int = 0):
         super().__init__(parent)
         self.record = record
         self.highlight = (highlight or '').strip()
+        self.note_count = int(note_count or 0)
         self.setObjectName('recordCard')
         self.comment = record['comment'] or ''
-        self.setFixedWidth(214)
+        self.setMinimumWidth(340)
+        self.setFixedHeight(self.CARD_H)
         self.setBorderRadius(12)
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
         self.setClickEnabled(True)
         self.setCursor(Qt.PointingHandCursor)
         self.clicked.connect(lambda: self.detail_requested.emit(int(self.record['id'])))
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(7)
+        root = QHBoxLayout(self)
+        root.setContentsMargins(12, 12, 14, 12)
+        root.setSpacing(14)
 
         cover = QLabel(self)
-        cover.setFixedSize(194, 272)
+        cover.setFixedSize(self.COVER_W, self.COVER_H)
         cover.setAlignment(Qt.AlignCenter)
-        cover.setPixmap(_empty_pixmap(194, 272))
-        cover.setStyleSheet('background:#0f131b; border-radius:7px;')
+        cover.setPixmap(_empty_pixmap(self.COVER_W, self.COVER_H))
+        cover.setStyleSheet(f'background:{_cover_bg_color()}; border-radius:6px;')
         self.cover_label = cover
         # 同步角标只有自定义封面才有，先不建，省下每个卡片一次标签构造。
         self.cover_sync_tag = None
-        layout.addWidget(cover)
-        self._request_cover(record['cover_path'] or '')
+        root.addWidget(cover)
+        self._request_cover(record['cover_path'] or '', prefer_sync=sync_cover)
         self._sync_tag(is_custom_cover(
             record['media_type'], record['subject_id'], record['cover_path'] or ''))
 
-        title = _text_label(self, '', 14, QFont.Weight.DemiBold, 'title')
-        title.setWordWrap(True)
+        body = QVBoxLayout()
+        body.setContentsMargins(0, 1, 0, 0)
+        body.setSpacing(5)
+        self.box = body
+
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        title = _text_label(self, '', 15, QFont.Weight.DemiBold, 'title')
+        title.setMinimumWidth(40)
         self.title_label = title
-        self.title_text = _elide_to_lines(title, record['title'] or '', 194, 2)
+        self.title_text = re.sub(r'\s+', ' ', record['title'] or '').strip()
         title.setToolTip(record['title'] or '')
-        layout.addWidget(title)
+        top.addWidget(title, 1)
 
-        if record['media_type'] == 'book':
-            stats = book_stats_text_full(record['subject_id'], int(record['word_count'] or 0))
-        else:
-            stats = movie_stats_text(record['intro'] or '', record['subject_id'])
-        stats_label = _text_label(self, stats)
-        if record['book_file']:
-            stats_label.setToolTip(record['book_file'])
-        self.stats_label = stats_label
-        layout.addWidget(stats_label)
-
-        meta = QHBoxLayout()
-        meta.setSpacing(5)
-        stars = int(record['rating'] or 0)
-        star_label = _text_label(self, '★' * stars + '☆' * (5 - stars) if stars else '未评分',
-                                 tone='gold')
-        self.star_label = star_label
-        meta.addWidget(star_label)
-        meta.addStretch(1)
-        date_text = record['effective_date'] or record['marked_date'] or '未设置'
-        date_label = _text_label(self, date_text)
-        self.date_label = date_label
-        meta.addWidget(date_label)
-        local = _text_label(self, '本地', tone='gold')
+        local = _text_label(self, '本地', size=11, tone='gold')
         local.setToolTip('本地修改过的评分/短评/日期，同步时不会覆盖')
         local.setVisible(bool(
             record['date_overridden'] or record['rating_overridden']
             or record['comment_overridden']
         ))
         self.local_label = local
-        meta.addWidget(local)
-        layout.addLayout(meta)
+        top.addWidget(local)
 
-        comment_label = _text_label(self, '')
+        date_text = self._short_date(record['effective_date'] or record['marked_date'])
+        date_label = _text_label(self, date_text, size=11)
+        self.date_label = date_label
+        top.addWidget(date_label)
+        body.addLayout(top)
+
+        meta = QHBoxLayout()
+        meta.setSpacing(8)
+        stars = int(record['rating'] or 0)
+        star_label = _text_label(
+            self, '★' * stars + '☆' * (5 - stars) if stars else '未评分',
+            size=12, tone='gold',
+        )
+        self.star_label = star_label
+        meta.addWidget(star_label)
+
+        stats_label = _text_label(self, self._stats_text(record), size=12)
+        if record['book_file']:
+            stats_label.setToolTip(record['book_file'])
+        self.stats_label = stats_label
+        meta.addWidget(stats_label, 1)
+
+        note_label = _text_label(self, '', size=11, tone='gold')
+        note_label.setVisible(self.note_count > 0)
+        if self.note_count > 0:
+            note_label.setText(f'{self.note_count} 条笔记')
+        self.note_label = note_label
+        meta.addWidget(note_label)
+        body.addLayout(meta)
+
+        comment_label = _text_label(self, '', size=12)
         comment_label.setWordWrap(True)
-        self.comment_text = _elide_to_lines(comment_label, self.comment, 194, 3)
+        comment_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.comment_text = re.sub(r'\s+', ' ', self.comment).strip()
         comment_label.setToolTip(self.comment)
-        # 没有短评就不占位：无短评卡片整体更矮，中间不留空白。
-        comment_label.setVisible(bool(self.comment))
         self.comment_label = comment_label
-        layout.addWidget(comment_label)
-        layout.addStretch(1)
-        self.box = layout
+        body.addWidget(comment_label, 1)
 
         actions = QHBoxLayout()
-        actions.setSpacing(2)
+        actions.setSpacing(3)
         if record['status'] == 'wish':
             type_text = '想看' if record['media_type'] == 'movie' else '想读'
         else:
             type_text = MEDIA_LABELS[record['media_type']]
-        type_label = _text_label(self, type_text, tone='gold')
+        type_label = _text_label(self, type_text, size=11, tone='gold')
         self.type_label = type_label
         actions.addWidget(type_label)
         actions.addStretch(1)
         cover_button = TransparentToolButton(FluentIcon.PHOTO, self)
-        cover_button.setIconSize(QSize(12, 12))
-        cover_button.setFixedSize(20, 20)
+        cover_button.setIconSize(QSize(13, 13))
+        cover_button.setFixedSize(24, 24)
         cover_button.setToolTip('更换封面')
         cover_button.installEventFilter(ToolTipFilter(cover_button))
-        cover_button.clicked.connect(lambda: self.cover_requested.emit(int(record['id'])))
+        cover_button.clicked.connect(lambda: self.cover_requested.emit(int(self.record['id'])))
         actions.addWidget(cover_button)
         link_button = TransparentToolButton(FluentIcon.LINK, self)
-        link_button.setIconSize(QSize(12, 12))
-        link_button.setFixedSize(20, 20)
+        link_button.setIconSize(QSize(13, 13))
+        link_button.setFixedSize(24, 24)
         link_button.setToolTip('打开豆瓣条目')
         link_button.installEventFilter(ToolTipFilter(link_button))
-        link_button.clicked.connect(lambda: self.link_requested.emit(record['url'] or ''))
+        link_button.clicked.connect(lambda: self.link_requested.emit(self.record['url'] or ''))
         actions.addWidget(link_button)
         if record['status'] == 'wish':
             plan_button = TransparentToolButton(FluentIcon.CALENDAR, self)
-            plan_button.setIconSize(QSize(12, 12))
-            plan_button.setFixedSize(20, 20)
+            plan_button.setIconSize(QSize(13, 13))
+            plan_button.setFixedSize(24, 24)
             plan_button.setToolTip('添加到计划')
             plan_button.installEventFilter(ToolTipFilter(plan_button))
-            plan_button.clicked.connect(lambda: self.plan_requested.emit(int(record['id'])))
+            plan_button.clicked.connect(lambda: self.plan_requested.emit(int(self.record['id'])))
             actions.addWidget(plan_button)
         else:
             edit_button = TransparentToolButton(FluentIcon.EDIT, self)
-            edit_button.setIconSize(QSize(12, 12))
-            edit_button.setFixedSize(20, 20)
+            edit_button.setIconSize(QSize(13, 13))
+            edit_button.setFixedSize(24, 24)
             edit_button.setToolTip('编辑日期、评分与短评')
             edit_button.installEventFilter(ToolTipFilter(edit_button))
-            edit_button.clicked.connect(lambda: self.edit_requested.emit(int(record['id'])))
+            edit_button.clicked.connect(lambda: self.edit_requested.emit(int(self.record['id'])))
             actions.addWidget(edit_button)
         delete_button = TransparentToolButton(FluentIcon.DELETE, self)
-        delete_button.setIconSize(QSize(12, 12))
-        delete_button.setFixedSize(20, 20)
+        delete_button.setIconSize(QSize(13, 13))
+        delete_button.setFixedSize(24, 24)
         delete_button.setToolTip('删除（移到回收站）')
         delete_button.installEventFilter(ToolTipFilter(delete_button))
-        delete_button.clicked.connect(lambda: self.delete_requested.emit(int(record['id'])))
+        delete_button.clicked.connect(lambda: self.delete_requested.emit(int(self.record['id'])))
         actions.addWidget(delete_button)
-        layout.addLayout(actions)
+        body.addLayout(actions)
+        root.addLayout(body, 1)
+
         self._tone_labels = [
-            title, stats_label, star_label, date_label, local, comment_label, type_label,
+            title, stats_label, star_label, date_label, local,
+            note_label, comment_label, type_label,
         ]
         qconfig.themeChanged.connect(self._apply_theme)
+        self.destroyed.connect(self._disconnect_theme)
+        self._relayout_texts()
         self.set_highlight(self.highlight)
-        # 固定高度，避免卡片刚加入布局时先以默认高度显示、随后再被撑开。
-        self.setFixedHeight(self.sizeHint().height())
+
+    @staticmethod
+    def _short_date(raw: str) -> str:
+        text = str(raw or '').strip()
+        if len(text) >= 10 and text[4] == '-' and text[7] == '-':
+            return text[5:10]
+        return text or '未设置'
+
+    @staticmethod
+    def _stats_text(record) -> str:
+        if record['media_type'] == 'book':
+            return book_stats_text_full(record['subject_id'], int(record['word_count'] or 0))
+        return movie_stats_text(record['intro'] or '', record['subject_id'])
+
+    def _text_width(self) -> int:
+        # 左侧封面 96 + 间距 14 + 左右边距 12+14 = 136
+        return max(160, self.width() - (self.COVER_W + 40))
+
+    def _relayout_texts(self) -> None:
+        w = self._text_width()
+        title_w = max(80, w - (self.date_label.sizeHint().width() + (38 if self.local_label.isVisible() else 8)))
+        self.title_label.ensurePolished()
+        fm_title = QFontMetrics(self.title_label.font())
+        elided_title = fm_title.elidedText(self.title_text, Qt.ElideRight, title_w)
+        if not self.highlight:
+            self.title_label.setTextFormat(Qt.PlainText)
+            self.title_label.setText(elided_title)
+        else:
+            self.title_label.setTextFormat(Qt.RichText)
+            self.title_label.setText(_highlight_html(elided_title, self.highlight))
+        if self.comment_text:
+            self.comment_label.setVisible(True)
+            if not self.highlight:
+                self.comment_label.setTextFormat(Qt.PlainText)
+                _elide_to_lines(self.comment_label, self.comment_text, w, 3)
+            else:
+                self.comment_label.setTextFormat(Qt.RichText)
+                elided = _elide_to_lines(
+                    self.comment_label, self.comment_text, w, 3,
+                    wrap=lambda chunk: _highlight_html(chunk, self.highlight),
+                )
+                self.comment_label.setText(_highlight_html(elided, self.highlight))
+        else:
+            self.comment_label.setTextFormat(Qt.PlainText)
+            self.comment_label.setText('暂无短评，点击查看详情或补写感想')
+            self.comment_label.setVisible(True)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._relayout_texts()
+
+    def _disconnect_theme(self, *_) -> None:
+        try:
+            qconfig.themeChanged.disconnect(self._apply_theme)
+        except (TypeError, RuntimeError):
+            pass
 
     def _apply_theme(self) -> None:
         for label in self._tone_labels:
             _apply_tone(label)
+        self.cover_label.setStyleSheet(f'background:{_cover_bg_color()}; border-radius:6px;')
+        try:
+            self.setBackgroundColor(self._normalBackgroundColor())
+        except Exception:
+            pass
+        if not (self.record['cover_path'] or ''):
+            self.cover_label.setPixmap(_empty_pixmap(self.COVER_W, self.COVER_H))
+        self.update()
 
     def _sync_tag(self, visible: bool) -> None:
         """自定义封面角标：需要时才建，避免每张卡都多一个标签。"""
         if visible and self.cover_sync_tag is None:
             tag = QLabel(' 同步 ', self.cover_label)
             tag.setStyleSheet(
-                'color:#241804; background:rgba(229,180,95,0.92); border-radius:9px;'
-                ' font-size:10px; font-weight:600; padding:0 2px;')
+                'color:#241804; background:rgba(229,180,95,0.92); border-radius:8px;'
+                ' font-size:9px; font-weight:600; padding:0 2px;')
             tag.setToolTip('自定义封面，豆瓣无法重新获取，会随云同步保存')
             tag.adjustSize()
-            tag.move(194 - tag.width() - 8, 8)
+            tag.move(self.COVER_W - tag.width() - 5, 5)
             tag.show()
             self.cover_sync_tag = tag
             return
         if self.cover_sync_tag is not None:
             self.cover_sync_tag.setVisible(visible)
 
-    def _request_cover(self, path: str) -> None:
+    def _request_cover(self, path: str, prefer_sync: bool = False) -> None:
         request_cover(
-            path, 194, 272, False,
+            path, self.COVER_W, self.COVER_H, True,
             lambda pixmap, target=path: self._apply_cover(target, pixmap),
+            prefer_sync=prefer_sync,
         )
 
     def _apply_cover(self, path: str, pixmap: QPixmap) -> None:
@@ -470,30 +590,27 @@ class RecordCard(CardWidget):
         except RuntimeError:
             pass
 
-    def update_record(self, record, highlight: str = '', force_cover: bool = False) -> None:
+    def update_record(self, record, highlight: str = '', force_cover: bool = False,
+                      note_count: int = None) -> None:
         old_cover = self.record['cover_path'] or ''
         self.record = record
         self.comment = record['comment'] or ''
-        self.box.setSpacing(7)
+        if note_count is not None:
+            self.note_count = int(note_count or 0)
+            self.note_label.setText(f'{self.note_count} 条笔记' if self.note_count > 0 else '')
+            self.note_label.setVisible(self.note_count > 0)
         if force_cover or (record['cover_path'] or '') != old_cover:
             self._request_cover(record['cover_path'] or '')
-        self.title_text = _elide_to_lines(
-            self.title_label, record['title'] or '', 194, 2)
+        self.title_text = re.sub(r'\s+', ' ', record['title'] or '').strip()
         self.title_label.setToolTip(record['title'] or '')
-        if record['media_type'] == 'book':
-            stats = book_stats_text_full(
-                record['subject_id'], int(record['word_count'] or 0)
-            )
-        else:
-            stats = movie_stats_text(record['intro'] or '', record['subject_id'])
-        self.stats_label.setText(stats)
+        self.stats_label.setText(self._stats_text(record))
         self.stats_label.setToolTip(record['book_file'] or '')
         stars = int(record['rating'] or 0)
         self.star_label.setText(
             '★' * stars + '☆' * (5 - stars) if stars else '未评分'
         )
         self.date_label.setText(
-            record['effective_date'] or record['marked_date'] or '未设置'
+            self._short_date(record['effective_date'] or record['marked_date'])
         )
         self.local_label.setVisible(bool(
             record['date_overridden'] or record['rating_overridden']
@@ -506,29 +623,17 @@ class RecordCard(CardWidget):
         else:
             type_text = MEDIA_LABELS[record['media_type']]
         self.type_label.setText(type_text)
-        if self.comment:
-            self.comment_text = _elide_to_lines(
-                self.comment_label, self.comment, 194, 3)
-            self.comment_label.setToolTip(self.comment)
-        else:
-            self.comment_text = ''
-        self.comment_label.setVisible(bool(self.comment))
-        self._sync_height()
+        self.comment_text = re.sub(r'\s+', ' ', self.comment).strip()
+        self.comment_label.setToolTip(self.comment)
         self.set_highlight(highlight)
 
     def _sync_height(self) -> None:
-        """短评出现/消失后重新计算卡片高度；没有短评的卡片不再预留三行。"""
-        self.layout().activate()
-        height = self.sizeHint().height()
-        if height > 0 and height != self.height():
-            self.setFixedHeight(height)
-            self.updateGeometry()
+        if self.height() != self.CARD_H:
+            self.setFixedHeight(self.CARD_H)
 
     def set_highlight(self, keyword: str) -> None:
         self.highlight = (keyword or '').strip()
-        self._set_label_text(self.title_label, self.title_text, 2)
-        if self.comment_label is not None:
-            self._set_label_text(self.comment_label, self.comment_text, 3)
+        self._relayout_texts()
 
     def _set_label_text(self, label, text: str, max_lines: int) -> None:
         if not self.highlight:
@@ -536,21 +641,22 @@ class RecordCard(CardWidget):
             label.setText(text)
             return
         label.setTextFormat(Qt.RichText)
-        # 高亮后的富文本行宽与纯文本略有差异，仍按 label 自己的换行结果裁剪。
         elided = _elide_to_lines(
-            label, text, 194, max_lines,
+            label, text, self._text_width(), max_lines,
             wrap=lambda chunk: _highlight_html(chunk, self.highlight))
         label.setText(_highlight_html(elided, self.highlight))
 
     def _normalBackgroundColor(self):
-        return QColor(255, 255, 255, 13 if isDarkTheme() else 235)
+        return QColor(255, 255, 255, 13) if isDarkTheme() else QColor('#fdfcf9')
 
     def _backdrop_color(self) -> QColor:
         """卡片下方（窗口）的底色，用于把半透明卡片压成不透明色。"""
+        if not isDarkTheme():
+            return QColor('#f3efe6')
         color = getattr(self.window(), 'backgroundColor', None)
         if isinstance(color, QColor):
             return QColor(color)
-        return QColor(32, 32, 32) if isDarkTheme() else QColor(243, 243, 243)
+        return QColor(32, 32, 32)
 
     @staticmethod
     def _flatten(color: QColor, backdrop: QColor) -> QColor:
@@ -570,9 +676,9 @@ class RecordCard(CardWidget):
         painter.fillRect(self.rect(), backdrop)
         rect = self.rect().adjusted(0, 0, -1, -1)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(self._flatten(self.backgroundColor, backdrop))
+        painter.setBrush(self._flatten(self._normalBackgroundColor(), backdrop))
         painter.drawRoundedRect(rect, self.borderRadius, self.borderRadius)
-        if not isDarkTheme():
-            painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor(15, 23, 42, 28), 1))
-            painter.drawRoundedRect(rect, self.borderRadius, self.borderRadius)
+        painter.setBrush(Qt.NoBrush)
+        border = QColor(255, 255, 255, 22) if isDarkTheme() else QColor(28, 25, 23, 20)
+        painter.setPen(QPen(border, 1))
+        painter.drawRoundedRect(rect, self.borderRadius, self.borderRadius)

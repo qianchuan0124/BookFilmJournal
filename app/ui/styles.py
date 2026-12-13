@@ -2,22 +2,22 @@ from qfluentwidgets import isDarkTheme, setCustomStyleSheet
 
 
 def surface_style(name: str, radius: int) -> str:
-    """卡片/行容器样式：暗色用极淡白色，亮色用白底 + 细边框区分层次"""
+    """卡片/行容器样式：暗色用极淡白色，亮色用暖纸白卡 + 细边框区分层次"""
     if isDarkTheme():
         return (
             f'#{name} {{ background-color: rgba(255,255,255,0.035); border-radius: {radius}px; }}'
             f'#{name}:hover {{ background-color: rgba(255,255,255,0.06); }}'
         )
     return (
-        f'#{name} {{ background-color: #ffffff; border: 1px solid rgba(15,23,42,0.10);'
+        f'#{name} {{ background-color: #fdfcf9; border: 1px solid rgba(28,25,23,0.10);'
         f' border-radius: {radius}px; }}'
-        f'#{name}:hover {{ background-color: #ffffff; border: 1px solid rgba(15,23,42,0.22); }}'
+        f'#{name}:hover {{ background-color: #ffffff; border: 1px solid rgba(166,111,20,0.38); }}'
     )
 
 
 def progress_style() -> str:
-    """进度条样式：亮色下用浅灰轨道，避免深色轨道过于抢眼"""
-    track = '#4a5563' if isDarkTheme() else '#dfe5ec'
+    """进度条样式：亮色下用温润浅米灰轨道，避免冷深灰过于抢眼"""
+    track = '#4a5563' if isDarkTheme() else '#e7e2d8'
     return (
         f'QProgressBar{{border:none;border-radius:3px;background:{track};}}'
         'QProgressBar::chunk{border-radius:3px;background:#55b7a5;}'
@@ -31,8 +31,20 @@ def flatten_button_bottom(button, selector: str) -> None:
 
 
 PRIMARY_LIGHT_QSS = (
-    'PrimaryPushButton{border:1px solid rgba(176,124,32,0.35);'
-    ' border-bottom:1px solid rgba(176,124,32,0.35);}'
+    'PrimaryPushButton{'
+    ' background-color:#c98a22; color:#ffffff;'
+    ' border:1px solid #b57a19; border-bottom:1px solid #a66d14;'
+    ' border-radius:7px; font-weight:600;'
+    '}'
+    'PrimaryPushButton:hover{'
+    ' background-color:#b87b1a; border:1px solid #a66d14; border-bottom:1px solid #966111;'
+    '}'
+    'PrimaryPushButton:pressed{'
+    ' background-color:#a66d14; border:1px solid #8f5c0f;'
+    '}'
+    'PrimaryPushButton:disabled{'
+    ' background-color:#dfd6c5; color:#9c9488; border:1px solid #d5ccbc;'
+    '}'
 )
 PRIMARY_DARK_QSS = (
     'PrimaryPushButton{border:1px solid transparent; border-bottom:1px solid transparent;}'
@@ -45,13 +57,13 @@ def style_primary_button(button) -> None:
 
 
 def search_edit_style(edit) -> None:
-    """搜索框：亮色下白底 + 均匀细边框，聚焦时描边金色"""
+    """搜索框：亮色下暖白底 + 细边框，聚焦时描边暖金"""
     setCustomStyleSheet(
         edit,
-        'LineEdit{background:#ffffff; border:1px solid rgba(15,23,42,0.14);'
-        ' border-radius:8px; padding:5px 10px;}'
-        'LineEdit:hover{border:1px solid rgba(15,23,42,0.24);}'
-        'LineEdit:focus{border:1px solid #e5b45f;}',
+        'LineEdit{background:#ffffff; border:1px solid rgba(28,25,23,0.12);'
+        ' border-radius:8px; padding:5px 10px; color:#1c1917;}'
+        'LineEdit:hover{border:1px solid rgba(28,25,23,0.22);}'
+        'LineEdit:focus{border:1px solid #c48a28;}',
         'LineEdit{background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.14);'
         ' border-radius:8px; padding:5px 10px;}'
         'LineEdit:hover{border:1px solid rgba(255,255,255,0.24);}'
@@ -65,6 +77,26 @@ def primary_button(*args, **kwargs):
     button = PrimaryPushButton(*args, **kwargs)
     style_primary_button(button)
     return button
+
+
+LIGHT_CONTROLS_QSS = (
+    'PushButton, ComboBox, CalendarPicker, DropDownPushButton{'
+    ' background-color:#fdfcf9; color:#2c2722;'
+    ' border:1px solid rgba(28,25,23,0.13); border-bottom:1px solid rgba(28,25,23,0.15);'
+    ' border-radius:7px;'
+    '}'
+    'PushButton:hover, ComboBox:hover, CalendarPicker:hover, DropDownPushButton:hover{'
+    ' background-color:#f6f1e6; border:1px solid rgba(166,111,20,0.34);'
+    '}'
+    'PushButton:pressed, ComboBox:pressed, CalendarPicker:pressed, DropDownPushButton:pressed{'
+    ' background-color:#efe7d6; border:1px solid rgba(166,111,20,0.42);'
+    '}'
+    'PushButton:disabled, ComboBox:disabled, CalendarPicker:disabled{'
+    ' background-color:#f1ede4; color:#a39b90; border:1px solid rgba(28,25,23,0.08);'
+    '}'
+    'TransparentToolButton:hover{ background-color:rgba(28,25,23,0.06); border-radius:6px; }'
+    'TransparentToolButton:pressed{ background-color:rgba(28,25,23,0.10); border-radius:6px; }'
+)
 
 
 def install_flat_buttons() -> None:
@@ -94,13 +126,13 @@ def install_flat_buttons() -> None:
 
 
 def input_style(widget, selector: str = 'LineEdit') -> None:
-    """输入框：统一白底/深色底的细边框与内边距"""
+    """输入框：亮色暖白底 + 暖石细边，暗色保持原有深色透明底"""
     setCustomStyleSheet(
         widget,
-        f'{selector}{{background:#ffffff; border:1px solid rgba(15,23,42,0.14);'
-        ' border-radius:8px; padding:6px 10px;}'
-        f'{selector}:hover{{border:1px solid rgba(15,23,42,0.24);}}'
-        f'{selector}:focus{{border:1px solid #e5b45f;}}',
+        f'{selector}{{background:#fdfcf9; border:1px solid rgba(28,25,23,0.12);'
+        ' border-radius:8px; padding:6px 10px; color:#1c1917;}'
+        f'{selector}:hover{{border:1px solid rgba(28,25,23,0.22);}}'
+        f'{selector}:focus{{border:1px solid #c48a28;}}',
         f'{selector}{{background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.14);'
         ' border-radius:8px; padding:6px 10px;}'
         f'{selector}:hover{{border:1px solid rgba(255,255,255,0.24);}}'
@@ -109,7 +141,7 @@ def input_style(widget, selector: str = 'LineEdit') -> None:
 
 
 def divider_style() -> str:
-    color = 'rgba(255,255,255,0.07)' if isDarkTheme() else 'rgba(15,23,42,0.10)'
+    color = 'rgba(255,255,255,0.07)' if isDarkTheme() else 'rgba(28,25,23,0.10)'
     return f'background: {color}; border: none;'
 
 
@@ -117,8 +149,8 @@ def cover_placeholder_style() -> str:
     if isDarkTheme():
         return ('background:#0f131b; border:1px dashed rgba(255,255,255,0.18);'
                 ' border-radius:8px; color:#5d6474; font-size:11px;')
-    return ('background:#f4f7fb; border:1px dashed rgba(15,23,42,0.22);'
-            ' border-radius:8px; color:#5f6b7a; font-size:11px;')
+    return ('background:#ede9e1; border:1px dashed rgba(28,25,23,0.18);'
+            ' border-radius:8px; color:#6b645c; font-size:11px;')
 
 
 def style_dialog_inputs(root) -> None:

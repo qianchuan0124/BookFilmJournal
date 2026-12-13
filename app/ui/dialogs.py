@@ -39,8 +39,10 @@ from app.media_meta import (
     parse_duration, release_text, set_book_pages, set_movie_duration,
 )
 from app.words import format_word_count
+from app.book_notes import count_book_notes
+from app.ui.book_notes_dialog import BookNotesDialog
 from app.ui.connectivity import service as connectivity_service
-from app.ui.record_card import _cover_pixmap
+from app.ui.record_card import _cover_bg_color, _cover_pixmap
 from app.ui.styles import (
     cover_placeholder_style, divider_style, input_style, primary_button,
 )
@@ -681,11 +683,22 @@ class RecordDetailDialog(MessageBoxBase):
         left.setSpacing(10)
         left.addWidget(StrongBodyLabel('记录信息', left_widget))
         self.cover_label = _CoverLabel(180, 260, left_widget)
-        self.cover_label.setStyleSheet('background:#0f131b; border-radius:6px;')
+        self.cover_label.setStyleSheet(f'background:{_cover_bg_color()}; border-radius:6px;')
         left.addWidget(self.cover_label, 0, Qt.AlignLeft)
-        self.change_cover_button = PushButton(FluentIcon.PHOTO, '更换封面', left_widget)
+        cover_actions = QWidget(left_widget)
+        cover_actions.setFixedWidth(180)
+        cover_action_layout = QHBoxLayout(cover_actions)
+        cover_action_layout.setContentsMargins(0, 0, 0, 0)
+        cover_action_layout.setSpacing(6)
+        self.change_cover_button = PushButton(FluentIcon.PHOTO, '封面', cover_actions)
+        self.change_cover_button.setToolTip('更换封面')
         self.change_cover_button.clicked.connect(self._change_cover)
-        left.addWidget(self.change_cover_button, 0, Qt.AlignLeft)
+        cover_action_layout.addWidget(self.change_cover_button, 1)
+        self.notes_button = PushButton(FluentIcon.DOCUMENT, '笔记', cover_actions)
+        self.notes_button.setToolTip('查看本书的 Kindle 和 Apple Books 笔记')
+        self.notes_button.clicked.connect(self._open_book_notes)
+        cover_action_layout.addWidget(self.notes_button, 1)
+        left.addWidget(cover_actions, 0, Qt.AlignLeft)
         self.info_layout = QVBoxLayout()
         self.info_layout.setSpacing(8)
         # 信息块贴底，让「时长」的底边与右侧资源区底边齐平。
@@ -784,6 +797,18 @@ class RecordDetailDialog(MessageBoxBase):
 
         self.cover_label.setSourcePixmap(_cover_pixmap(record['cover_path'] or '', 180, 260, fill=True))
         self._refresh_resources()
+        local_book_id = 0
+        if media_type == 'book':
+            for book in self.db.list_local_books(limit=10000):
+                if int(book['record_id'] or 0) == int(record['id']):
+                    local_book_id = int(book['id'])
+                    break
+        note_count = count_book_notes(self.db, local_book_id, str(record['title'] or '')) if media_type == 'book' else 0
+        self.notes_button.setVisible(media_type == 'book')
+        self.notes_button.setText('笔记')
+        self.notes_button.setToolTip(
+            f'查看本书的 {note_count} 条笔记' if note_count else '查看本书笔记'
+        )
         while self.info_layout.count():
             item = self.info_layout.takeAt(0)
             widget = item.widget()
@@ -832,6 +857,29 @@ class RecordDetailDialog(MessageBoxBase):
     def _on_connectivity_changed(self, *_args) -> None:
         if self.isVisible():
             self._refresh_resources()
+
+
+    def _open_book_notes(self) -> None:
+        local_book_id = 0
+        for book in self.db.list_local_books(limit=10000):
+            if int(book['record_id'] or 0) == int(self.record['id']):
+                local_book_id = int(book['id'])
+                break
+        dialog = BookNotesDialog(
+            self.db, local_book_id=local_book_id,
+            title=str(self.record['title'] or ''), parent=self,
+        )
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+        note_count = count_book_notes(
+            self.db, local_book_id, str(self.record['title'] or ''),
+        )
+        self.notes_button.setText('笔记')
+        self.notes_button.setToolTip(
+            f'查看本书的 {note_count} 条笔记' if note_count else '查看本书笔记'
+        )
 
     def _change_cover(self) -> None:
         dialog = CoverChangeDialog(self.db, self.record, self)
@@ -906,7 +954,7 @@ class ItemDetailDialog(MessageBoxBase):
         left.setSpacing(10)
         left.addWidget(StrongBodyLabel('条目信息', left_widget))
         cover = _CoverLabel(180, 260, left_widget)
-        cover.setStyleSheet('background:#0f131b; border-radius:6px;')
+        cover.setStyleSheet(f'background:{_cover_bg_color()}; border-radius:6px;')
         cover.setSourcePixmap(
             _cover_pixmap(self.data.get('cover_path') or '', 180, 260, fill=True))
         left.addWidget(cover, 0, Qt.AlignLeft)
@@ -1401,7 +1449,7 @@ class CoverPicker(QLabel):
             self.setText('图片无法读取')
             return
         canvas = QPixmap(self.size())
-        canvas.fill(QColor('#0f131b'))
+        canvas.fill(QColor(_cover_bg_color()))
         small = pixmap.scaled(
             max(1, self.width() // 10), max(1, self.height() // 10),
             Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation,
@@ -2211,7 +2259,7 @@ class SnapshotPickerDialog(MessageBoxBase):
         self.viewLayout.addWidget(SubtitleLabel('从同步目录恢复', self))
         hint = CaptionLabel(
             '每台设备保留 3 份自动备份 + 2 份手动备份。恢复会用所选快照覆盖本机数据库，'
-            '覆盖前会把当前数据库自动备份到 data/backups。',
+            '覆盖前会把当前数据库自动备份到 data/backups；笔记会在恢复后自动合并。',
             self,
         )
         hint.setWordWrap(True)
@@ -2261,6 +2309,9 @@ class SnapshotPickerDialog(MessageBoxBase):
         book_words = counts.get('book_words', 0)
         if book_words:
             parts.append(f"{book_words}本字数")
+        notes = counts.get('book_annotations', 0)
+        if notes:
+            parts.append(f"{notes}条笔记")
         return ' · '.join(parts)
 
     @staticmethod
@@ -2329,6 +2380,9 @@ class SnapshotPickerDialog(MessageBoxBase):
             book_meta = counts.get('book_meta', 0)
             if book_meta:
                 data_parts.append(f"{book_meta} 条书籍元数据")
+            notes = counts.get('book_annotations', 0)
+            if notes:
+                data_parts.append(f"笔记 {notes} 条（单独同步）")
             ignored = counts.get('ignored_subjects', 0)
             purged = counts.get('purged_records', 0)
             if ignored or purged:

@@ -37,6 +37,14 @@ BOOK_WORDS_CACHE = CACHE_DIR / 'book_words.json'
 APP_VERSION = '0.1.1'
 APP_VERSION_TEXT = f'v{APP_VERSION}'
 
+
+def is_debug_build() -> bool:
+    """源码运行或调试器附加时视为 Debug；可用 SHUYINGJILU_DEBUG=0/1 覆盖。"""
+    override = os.environ.get('SHUYINGJILU_DEBUG', '').strip().lower()
+    if override:
+        return override not in ('0', 'false', 'no', 'off')
+    return bool(sys.gettrace()) or not getattr(sys, 'frozen', False)
+
 MEDIA_LABELS = {'movie': '观影', 'book': '读书'}
 MEDIA_NOUNS = {'movie': '部', 'book': '本'}
 READ_LABELS = {'movie': ('已看', '未看'), 'book': ('已读', '未读')}

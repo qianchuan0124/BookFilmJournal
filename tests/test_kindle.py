@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -10,8 +11,11 @@ from PIL import Image
 
 from app.cloud_sync import (
     LOCAL_ONLY_TABLES, LOCAL_SETTING_KEYS, PRESERVE_ON_RESTORE,
-    _restore_local_only_tables, state_id,
+    _device_tag, _restore_local_only_tables, _sidecar_notes_count,
+    create_snapshot, load_manifest, restore_snapshot, state_id,
 )
+from app.apple_books import import_annotations, read_annotations
+from app.book_notes import load_book_notes
 from app.db import Database
 from app.kindle.calibre_meta import find_local_matches, read_calibre_books
 from app.kindle.clippings import parse_clippings
@@ -20,8 +24,9 @@ from app.kindle.device_books import DeviceBook, find_missing_groups, scan_device
 from app.kindle.library import LocalLibrary, _epub_metadata
 from app.kindle.names import safe_file_name
 from app.kindle.preview import _epub_body
-from app.kindle.thumbnail import _safe_identifier
+from app.kindle.thumbnail import _safe_identifier, ensure_asin, read_identifiers
 from app.kindle.transfer import TransferError, copy_to_device
+from app.note_sync import export_local_notes, merge_into_db
 
 
 class KindleBackendTests(unittest.TestCase):
@@ -260,6 +265,505 @@ class KindleBackendTests(unittest.TestCase):
         _restore_local_only_tables(self.db, backup)
         self.assertEqual(len(self.db.list_local_books()), 1)
         self.assertEqual(self.db.count_kindle_clippings_for_title('Local Only'), 1)
+
+    def _book_with_notes(self):
+        book_id = self.db.add_local_book({
+            'title': 'Book Notes', 'authors': 'Author', 'format': 'epub',
+            'path': '/tmp/book-notes.epub',
+        })
+        self.db.import_book_annotations([
+            {
+                'local_book_id': book_id, 'source_id': 'source-1',
+                'asset_id': 'asset', 'title': 'Book Notes', 'authors': 'Author',
+                'kind': 'highlight', 'selected_text': 'same', 'note': '',
+                'created_at': '2026-12-13 10:00:00',
+                'modified_at': '2026-12-13 10:00:00', 'fingerprint': 'fp-a',
+            },
+            {
+                'local_book_id': book_id, 'source_id': 'source-2',
+                'asset_id': 'asset', 'title': 'Book Notes', 'authors': 'Author',
+                'kind': 'highlight', 'selected_text': 'same', 'note': '',
+                'created_at': '2026-12-13 11:00:00',
+                'modified_at': '2026-12-13 11:00:00', 'fingerprint': 'fp-b',
+            },
+        ])
+        self.db.import_kindle_clippings([
+            {
+                'fingerprint': 'kindle-same', 'title': 'Book Notes',
+                'authors': 'Author', 'kind': 'highlight', 'content': 'same',
+                'added_at': '2026-12-13 12:00:00',
+            },
+            {
+                'fingerprint': 'kindle-only', 'title': 'Book Notes',
+                'authors': 'Author', 'kind': 'highlight', 'content': 'kindle-only',
+                'added_at': '2026-12-13 13:00:00',
+            },
+        ])
+        return book_id
+
+    def test_book_notes_cross_source_dedupe_keeps_same_source_duplicates(self) -> None:
+        book_id = self._book_with_notes()
+        items = load_book_notes(self.db, book_id, 'Book Notes')
+        self.assertEqual(len(items), 3)
+        self.assertEqual(sum(1 for item in items if item['source_key'] == 'apple'), 2)
+        self.assertEqual(sum(1 for item in items if item['source_key'] == 'kindle'), 1)
+
+    def test_note_sync_conflict_and_local_resolution(self) -> None:
+        book_id = self._book_with_notes()
+        result = merge_into_db(self.db, [{
+            'source': 'apple_books', 'source_id': 'source-1',
+            'asset_id': 'asset', 'title': 'Book Notes', 'authors': 'Author',
+            'kind': 'highlight', 'selected_text': 'remote', 'note': '',
+            'created_at': '2026-12-13 10:00:00',
+            'modified_at': '2026-12-13 14:00:00', 'fingerprint': 'fp-a',
+        }])
+        self.assertEqual(result['skipped'], 1)
+        self.assertEqual(self.db.count_book_annotation_conflicts(), 1)
+        before_resolve = self.db.list_book_annotations(local_book_id=book_id)
+        self.assertTrue(any(row['selected_text'] == 'same' for row in before_resolve))
+        conflict = self.db.list_book_annotation_conflicts()[0]
+        self.assertTrue(self.db.resolve_book_annotation_conflict(
+            int(conflict['id']), keep_local=True,
+        ))
+        rows = self.db.list_book_annotations(local_book_id=book_id)
+        self.assertTrue(any(row['selected_text'] == 'same' for row in rows))
+        self.assertEqual(self.db.count_book_annotation_conflicts(), 0)
+
+    def test_apple_books_path_is_local_only(self) -> None:
+        for key in ('apple_annotations_path', 'apple_library_path'):
+            self.assertIn(key, LOCAL_SETTING_KEYS)
+            self.assertIn(key, PRESERVE_ON_RESTORE)
+
+    def test_reimport_preserves_local_edit_and_records_conflict(self) -> None:
+        book_id = self._book_with_notes()
+        row = next(
+            item for item in self.db.list_book_annotations(local_book_id=book_id)
+            if item['source_id'] == 'source-1'
+        )
+        self.db.update_book_annotation(int(row['id']), '本地编辑', '本地笔记')
+        result = self.db.import_book_annotations([{
+            'local_book_id': book_id, 'source_id': 'source-1',
+            'asset_id': 'asset', 'title': 'Book Notes', 'authors': 'Author',
+            'kind': 'highlight', 'selected_text': 'apple 新内容', 'note': '',
+            'created_at': '2026-12-13 10:00:00',
+            'modified_at': '2026-12-13 14:00:00', 'fingerprint': 'fp-a',
+        }], preserve_existing=True, make_conflicts=True)
+        self.assertEqual(result['skipped'], 1)
+        row = next(
+            item for item in self.db.list_book_annotations(local_book_id=book_id)
+            if item['source_id'] == 'source-1'
+        )
+        self.assertEqual((row['selected_text'], row['note']), ('本地编辑', '本地笔记'))
+        self.assertEqual(self.db.count_book_annotation_conflicts(), 1)
+        conflict = self.db.list_book_annotation_conflicts()[0]
+        self.assertTrue(self.db.resolve_book_annotation_conflict(
+            int(conflict['id']), keep_local=False,
+        ))
+        row = next(
+            item for item in self.db.list_book_annotations(local_book_id=book_id)
+            if item['source_id'] == 'source-1'
+        )
+        self.assertEqual(row['selected_text'], 'apple 新内容')
+
+    def test_prune_resolved_conflict_rows(self) -> None:
+        self._book_with_notes()
+        merge_into_db(self.db, [{
+            'source': 'apple_books', 'source_id': 'source-1',
+            'asset_id': 'asset', 'title': 'Book Notes', 'authors': 'Author',
+            'kind': 'highlight', 'selected_text': 'remote', 'note': '',
+            'created_at': '2026-12-13 10:00:00',
+            'modified_at': '2026-12-13 14:00:00', 'fingerprint': 'fp-a',
+        }])
+        conflict = self.db.list_book_annotation_conflicts()[0]
+        self.assertTrue(self.db.resolve_book_annotation_conflict(
+            int(conflict['id']), keep_local=True,
+        ))
+        with self.db._connect() as conn:
+            conn.execute(
+                "UPDATE book_annotation_conflicts SET resolved_at='2000-01-01 00:00:00'"
+                ' WHERE id=?', (int(conflict['id']),),
+            )
+        self.assertEqual(self.db.prune_resolved_book_annotation_conflicts(days=30), 1)
+
+    def test_kindle_title_lookup_does_not_match_content_or_similar_titles(self) -> None:
+        self.db.import_kindle_clippings([
+            {'fingerprint': 'fp-a', 'title': 'Book A', 'kind': 'highlight',
+             'location': '1-2', 'content': 'mentions Book B in passing'},
+            {'fingerprint': 'fp-b', 'title': 'Book B', 'kind': 'highlight',
+             'location': '3-4', 'content': 'real note'},
+            {'fingerprint': 'fp-c', 'title': '三体Ⅱ·黑暗森林', 'kind': 'highlight',
+             'location': '5-6', 'content': 'sequel note'},
+        ])
+        items = load_book_notes(self.db, 0, 'Book B')
+        self.assertEqual([item['text'] for item in items], ['real note'])
+        self.assertEqual(load_book_notes(self.db, 0, '三体'), [])
+
+    def test_annotation_empty_asset_group_does_not_include_other_assets(self) -> None:
+        book_id = self.db.add_local_book({
+            'title': 'No Asset', 'authors': '', 'format': 'epub',
+            'path': '/tmp/no-asset.epub',
+        })
+        self.db.import_book_annotations([
+            {'local_book_id': book_id, 'source_id': 'no-asset',
+             'asset_id': '', 'title': 'No Asset', 'selected_text': 'a', 'note': ''},
+            {'local_book_id': book_id, 'source_id': 'with-asset',
+             'asset_id': 'A1', 'title': 'With Asset', 'selected_text': 'b', 'note': ''},
+        ])
+        empty_rows = self.db.list_book_annotations(asset_id='', empty_asset=True)
+        self.assertEqual({row['source_id'] for row in empty_rows}, {'no-asset'})
+        assets = self.db.list_annotation_assets()
+        self.assertEqual({row['asset_id'] for row in assets}, {'', 'A1'})
+
+    def test_kindle_reimport_after_edit_keeps_single_row(self) -> None:
+        original = {
+            'fingerprint': 'fp-edit', 'title': 'Dune', 'authors': 'Frank Herbert',
+            'kind': 'highlight', 'page': '', 'location': '100-101',
+            'added_at': '2026-12-13', 'content': 'original text',
+        }
+        self.db.import_kindle_clippings([original])
+        row = self.db.list_kindle_clippings_for_title('Dune')[0]
+        self.db.update_kindle_clipping(int(row['id']), 'edited text')
+        result = self.db.import_kindle_clippings([original])
+        self.assertEqual(result['added'], 0)
+        self.assertEqual(result['skipped'], 1)
+        rows = self.db.list_kindle_clippings_for_title('Dune')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['content'], 'edited text')
+
+    def test_restore_keeps_local_notes_without_self_conflict(self) -> None:
+        self._book_with_notes()
+        folder = self.root / '书影记录'
+        folder.mkdir()
+        self.db.set_setting('cloud_sync_dir', str(folder))
+        self.assertFalse(create_snapshot(self.db, kind='manual').get('skipped'))
+        note = next(
+            row for row in self.db.list_book_annotations(limit=1000)
+            if row['source_id'] == 'source-1'
+        )
+        self.db.update_book_annotation(int(note['id']), '本地新编辑', '')
+        notes_dir = folder / 'notes'
+        notes_dir.mkdir(exist_ok=True)
+        (notes_dir / 'book_notes_other.json').write_text(json.dumps({
+            'version': 1,
+            'notes': [{
+                'source': 'apple_books', 'source_id': 'remote-1',
+                'asset_id': 'asset', 'title': 'Book Notes',
+                'selected_text': 'remote note', 'note': '',
+            }],
+        }, ensure_ascii=False), encoding='utf-8')
+
+        restored = restore_snapshot(self.db)
+
+        self.assertEqual(self.db.count_book_annotation_conflicts(), 0)
+        rows = self.db.list_book_annotations(limit=1000)
+        local = next(row for row in rows if row['source_id'] == 'source-1')
+        self.assertEqual(local['selected_text'], '本地新编辑')
+        self.assertTrue(any(row['source_id'] == 'remote-1' for row in rows))
+        self.assertGreaterEqual(int(restored.get('notes') or 0), 1)
+
+
+    def test_resolve_conflict_keep_both_keeps_local_copy(self) -> None:
+        book_id = self._book_with_notes()
+        merge_into_db(self.db, [{
+            'source': 'apple_books', 'source_id': 'source-1',
+            'asset_id': 'asset', 'title': 'Book Notes', 'authors': 'Author',
+            'kind': 'highlight', 'selected_text': 'remote', 'note': '',
+            'created_at': '2026-12-13 10:00:00',
+            'modified_at': '2026-12-13 14:00:00', 'fingerprint': 'fp-a',
+        }])
+        conflict = self.db.list_book_annotation_conflicts()[0]
+        self.assertTrue(self.db.resolve_book_annotation_conflict(
+            int(conflict['id']), keep_local=False, keep_both=True,
+        ))
+        rows = self.db.list_book_annotations(local_book_id=book_id)
+        main = next(row for row in rows if row['source_id'] == 'source-1')
+        self.assertEqual(main['selected_text'], 'remote')
+        copies = [row for row in rows if '#conflict-' in row['source_id']]
+        self.assertEqual(len(copies), 1)
+        self.assertEqual(copies[0]['selected_text'], 'same')
+
+
+    def test_resolved_conflict_does_not_reappear_on_next_import(self) -> None:
+        book_id = self._book_with_notes()
+        remote = {
+            'source': 'apple_books', 'source_id': 'source-1',
+            'asset_id': 'asset', 'title': 'Book Notes', 'authors': 'Author',
+            'kind': 'highlight', 'selected_text': 'remote', 'note': '',
+            'created_at': '2026-12-13 10:00:00',
+            'modified_at': '2026-12-13 14:00:00', 'fingerprint': 'fp-a',
+        }
+        merge_into_db(self.db, [remote])
+        conflict = self.db.list_book_annotation_conflicts()[0]
+        self.assertTrue(self.db.resolve_book_annotation_conflict(
+            int(conflict['id']), keep_local=True,
+        ))
+        merge_into_db(self.db, [remote])
+        self.assertEqual(self.db.count_book_annotation_conflicts(), 0)
+        rows = self.db.list_book_annotations(local_book_id=book_id)
+        main = next(row for row in rows if row['source_id'] == 'source-1')
+        self.assertEqual(main['selected_text'], 'same')
+
+
+    def test_apple_reimport_after_keep_local_does_not_recreate_conflict(self) -> None:
+        book_id = self._book_with_notes()
+        row = next(
+            item for item in self.db.list_book_annotations(local_book_id=book_id)
+            if item['source_id'] == 'source-1'
+        )
+        self.db.update_book_annotation(int(row['id']), '本地编辑', '')
+        entry = {
+            'local_book_id': book_id, 'source_id': 'source-1',
+            'asset_id': 'asset', 'title': 'Book Notes', 'authors': 'Author',
+            'kind': 'highlight', 'selected_text': 'apple 新内容', 'note': '',
+            'created_at': '2026-12-13 10:00:00',
+            'modified_at': '2026-12-13 14:00:00', 'fingerprint': 'fp-a',
+        }
+        self.db.import_book_annotations(
+            [entry], preserve_existing=True, make_conflicts=True,
+        )
+        conflict = self.db.list_book_annotation_conflicts()[0]
+        self.assertTrue(self.db.resolve_book_annotation_conflict(
+            int(conflict['id']), keep_local=True,
+        ))
+        self.db.import_book_annotations(
+            [entry], preserve_existing=True, make_conflicts=True,
+        )
+        self.assertEqual(self.db.count_book_annotation_conflicts(), 0)
+        rows = self.db.list_book_annotations(local_book_id=book_id)
+        main = next(item for item in rows if item['source_id'] == 'source-1')
+        self.assertEqual(main['selected_text'], '本地编辑')
+
+
+    def test_backup_with_foreign_latest_snapshot_only_exports_notes(self) -> None:
+        self._book_with_notes()
+        folder = self.root / '书影记录'
+        folder.mkdir()
+        self.db.set_setting('cloud_sync_dir', str(folder))
+        tag = '0000' if _device_tag() != '0000' else '1111'
+        name = f'douban_trace_20261213_120000_{tag}_auto.db'
+        foreign = folder / name
+        foreign.write_bytes(self.db.path.read_bytes())
+        manifest = {
+            'snapshot': name, 'tag': tag, 'kind': 'auto',
+            'created_at': '2026-12-13 12:00:00',
+            'counts': {'records': 0},
+        }
+        (folder / 'latest.json').write_text(
+            json.dumps(manifest, ensure_ascii=False), encoding='utf-8',
+        )
+        self.db.set_setting('cloud_sync_last_state', state_id(self.db.path))
+
+        result = create_snapshot(self.db, kind='manual')
+
+        self.assertTrue(result.get('skipped'))
+        self.assertTrue(result.get('notes_changed'))
+        self.assertEqual(len(list(folder.glob('douban_trace_*.db'))), 1)
+        self.assertEqual(json.loads((folder / 'latest.json').read_text(
+            encoding='utf-8')), manifest)
+        notes_file = folder / 'notes' / f'book_notes_{_device_tag()}.json'
+        self.assertTrue(notes_file.is_file())
+
+    def test_backup_creates_snapshot_for_own_latest_when_notes_change(self) -> None:
+        book_id = self._book_with_notes()
+        folder = self.root / '书影记录'
+        folder.mkdir()
+        self.db.set_setting('cloud_sync_dir', str(folder))
+        first = create_snapshot(self.db, kind='manual')
+        self.assertFalse(first.get('skipped'))
+        note = next(
+            row for row in self.db.list_book_annotations(local_book_id=book_id)
+            if row['source_id'] == 'source-1'
+        )
+        self.db.update_book_annotation(int(note['id']), '只改笔记', '')
+        second = create_snapshot(self.db, kind='manual')
+        self.assertFalse(second.get('skipped'))
+        self.assertNotEqual(second.get('snapshot'), first.get('snapshot'))
+
+
+    def test_ensure_asin_fills_empty_exth_record_stably(self) -> None:
+        path = self.root / 'book.azw3'
+        record = (113).to_bytes(4, 'big') + (18).to_bytes(4, 'big') + b'\x00' * 10
+        header = (
+            b'EXTH' + (12 + len(record)).to_bytes(4, 'big')
+            + (1).to_bytes(4, 'big') + record
+        )
+        path.write_bytes(b'PADDING' * 100 + header)
+        self.assertEqual(read_identifiers(path)[0], '')
+        first = ensure_asin(path)
+        self.assertEqual(len(first), 10)
+        self.assertTrue(first.startswith('B0'))
+        self.assertEqual(read_identifiers(path)[0], first)
+        self.assertEqual(ensure_asin(path), first)
+        self.assertEqual(read_identifiers(path)[0], first)
+
+
+    def test_apple_books_import_and_schema_variant(self) -> None:
+        lib = self.root / 'BKLibrary.sqlite'
+        conn = sqlite3.connect(lib)
+        conn.execute(
+            'CREATE TABLE ZBKLIBRARYASSET (ZASSETID TEXT, ZTITLE TEXT, ZAUTHOR TEXT,'
+            ' ZPATH TEXT, ZREADINGPROGRESS REAL, ZISFINISHED INT)'
+        )
+        conn.execute(
+            "INSERT INTO ZBKLIBRARYASSET VALUES ('A1', '测试书', '作者', '/x.epub', 0.5, 1)"
+        )
+        conn.commit()
+        conn.close()
+        ann = self.root / 'AEAnnotation.sqlite'
+        conn = sqlite3.connect(ann)
+        conn.execute(
+            'CREATE TABLE ZAEANNOTATION (ZANNOTATIONUUID TEXT, ZANNOTATIONASSETID TEXT,'
+            ' ZANNOTATIONTYPE INT, ZANNOTATIONSELECTEDTEXT TEXT, ZANNOTATIONNOTE TEXT,'
+            ' ZANNOTATIONLOCATION TEXT, ZANNOTATIONCREATIONDATE REAL,'
+            ' ZANNOTATIONMODIFICATIONDATE REAL, ZANNOTATIONDELETED INT)'
+        )
+        conn.executemany(
+            'INSERT INTO ZAEANNOTATION VALUES (?,?,?,?,?,?,?,?,?)',
+            [
+                ('u1', 'A1', 2, '划线内容', '', 'loc1', 788000000.0, 788000001.0, 0),
+                ('u2', 'A1', 2, '', '我的笔记', 'loc2', 788000100.0, 788000100.0, 0),
+                ('u3', 'A1', 2, '已删除', '', 'loc3', 788000200.0, 788000200.0, 1),
+            ],
+        )
+        conn.commit()
+        conn.close()
+        book_id = self.db.add_local_book({
+            'title': '测试书', 'authors': '作者', 'format': 'epub',
+            'path': '/x.epub',
+        })
+        result = import_annotations(self.db, ann, lib)
+        self.assertEqual(result['total'], 2)
+        self.assertEqual(result['added'], 2)
+        rows = self.db.list_book_annotations(local_book_id=book_id)
+        self.assertEqual({row['source_id'] for row in rows}, {'u1', 'u2'})
+        self.assertEqual(
+            {row['source_id']: row['kind'] for row in rows},
+            {'u1': 'highlight', 'u2': 'note'},
+        )
+
+        variant = self.root / 'AEAnnotation2.sqlite'
+        conn = sqlite3.connect(variant)
+        conn.execute(
+            'CREATE TABLE ZAEANNOTATION (ZANNOTATIONTYPE INT,'
+            ' ZANNOTATIONSELECTEDTEXT TEXT, ZANNOTATIONNOTE TEXT,'
+            ' ZANNOTATIONCREATIONDATE REAL)'
+        )
+        conn.execute("INSERT INTO ZAEANNOTATION VALUES (2, '变体划线', '', 788000300.0)")
+        conn.commit()
+        conn.close()
+        entries = read_annotations(variant, lib)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]['selected_text'], '变体划线')
+        self.assertEqual(entries[0]['asset_id'], '')
+        self.assertEqual(entries[0]['source_id'], entries[0]['fingerprint'])
+
+
+    def test_restore_keeps_own_notes_after_db_loss(self) -> None:
+        self._book_with_notes()
+        folder = self.root / '书影记录'
+        folder.mkdir()
+        self.db.set_setting('cloud_sync_dir', str(folder))
+        self.assertFalse(create_snapshot(self.db, kind='manual').get('skipped'))
+
+        # 模拟重装/换库：新数据库 + 同一同步目录（同设备标记）
+        fresh = Database(self.root / 'fresh.db')
+        fresh.set_setting('cloud_sync_dir', str(folder))
+        restore_snapshot(fresh)
+
+        rows = fresh.list_book_annotations(limit=100)
+        self.assertIn('source-1', {row['source_id'] for row in rows})
+        self.assertIn('source-2', {row['source_id'] for row in rows})
+        self.assertEqual(fresh.count_kindle_clippings_for_title('Book Notes'), 2)
+        tags = {json.loads(path.read_text(encoding='utf-8')).get('device', {}).get('tag')
+                for path in (folder / 'notes').glob('book_notes_*.json')}
+        self.assertTrue(tags)
+
+
+    def test_export_recovers_own_notes_file_into_empty_db(self) -> None:
+        self._book_with_notes()
+        folder = self.root / '书影记录'
+        folder.mkdir()
+        self.db.set_setting('cloud_sync_dir', str(folder))
+        export_local_notes(self.db, folder)
+
+        fresh = Database(self.root / 'reinstalled.db')
+        fresh.set_setting('cloud_sync_dir', str(folder))
+        result = export_local_notes(fresh, folder)
+
+        self.assertGreater(result['count'], 0)
+        rows = fresh.list_book_annotations(limit=100)
+        self.assertIn('source-1', {row['source_id'] for row in rows})
+        self.assertGreaterEqual(
+            fresh.count_kindle_clippings_for_title('Book Notes'), 1,
+        )
+
+
+    def test_export_does_not_resurrect_deleted_kindle_clipping(self) -> None:
+        self._book_with_notes()
+        folder = self.root / '书影记录'
+        folder.mkdir()
+        self.db.set_setting('cloud_sync_dir', str(folder))
+        export_local_notes(self.db, folder)
+        row = next(
+            item for item in self.db.list_kindle_clippings(limit=100)
+            if item['fingerprint'] == 'kindle-only'
+        )
+        self.db.delete_kindle_clipping(int(row['id']))
+        export_local_notes(self.db, folder)
+        remaining = {
+            item['fingerprint'] for item in self.db.list_kindle_clippings(limit=100)
+        }
+        self.assertNotIn('kindle-only', remaining)
+        self.assertIn('kindle-same', remaining)
+
+
+    def test_restore_does_not_resurrect_deleted_kindle_clipping(self) -> None:
+        self._book_with_notes()
+        folder = self.root / '书影记录'
+        folder.mkdir()
+        self.db.set_setting('cloud_sync_dir', str(folder))
+        create_snapshot(self.db, kind='manual')
+        row = next(
+            item for item in self.db.list_kindle_clippings(limit=100)
+            if item['fingerprint'] == 'kindle-only'
+        )
+        self.db.delete_kindle_clipping(int(row['id']))
+        restore_snapshot(self.db)
+        remaining = {
+            item['fingerprint'] for item in self.db.list_kindle_clippings(limit=100)
+        }
+        self.assertNotIn('kindle-only', remaining)
+        self.assertIn('kindle-same', remaining)
+
+
+    def test_snapshot_counts_include_recovered_notes(self) -> None:
+        self._book_with_notes()
+        folder = self.root / '书影记录'
+        folder.mkdir()
+        self.db.set_setting('cloud_sync_dir', str(folder))
+        export_local_notes(self.db, folder)
+
+        fresh = Database(self.root / 'counts.db')
+        fresh.set_setting('cloud_sync_dir', str(folder))
+        result = create_snapshot(fresh, kind='manual')
+        self.assertGreater(result.get('notes', 0), 0)
+        manifest = load_manifest(folder)
+        self.assertEqual(
+            manifest['counts']['book_annotations'], result['notes'],
+        )
+
+
+    def test_sidecar_notes_count_reads_tail_and_head(self) -> None:
+        padding = b'A' * (100 * 1024)
+        tail = self.root / 'tail.ios.json'
+        tail.write_bytes(b'{"coverData":"' + padding + b'","bookAnnotations": 12}')
+        self.assertEqual(_sidecar_notes_count(tail), 12)
+        head = self.root / 'head.ios.json'
+        head.write_bytes(b'{"bookAnnotations": 7,"coverData":"' + padding + b'"}')
+        self.assertEqual(_sidecar_notes_count(head), 7)
+        missing = self.root / 'none.ios.json'
+        missing.write_text('{"records": []}', encoding='utf-8')
+        self.assertIsNone(_sidecar_notes_count(missing))
 
 
 if __name__ == '__main__':

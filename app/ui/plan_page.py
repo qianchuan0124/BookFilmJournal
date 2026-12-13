@@ -27,7 +27,7 @@ from app.ui.read_stamp import ReadStamp
 from app.ui.segmented import SegmentedSwitch
 from app.ui.scroll_area import SmoothScrollArea
 from app.ui.styles import progress_style, search_edit_style, surface_style, primary_button
-from app.ui.record_card import _cover_pixmap, _elide_to_lines, _highlight_html
+from app.ui.record_card import _cover_bg_color, _cover_pixmap, _elide_to_lines, _highlight_html
 
 SOURCE_LABELS = {'wish': '想看/想读', 'doulist': '豆列', 'manual': '手动'}
 
@@ -46,7 +46,7 @@ def _count_text(media_type: str, read: int, total: int) -> str:
 
 def _folder_placeholder(width: int, height: int) -> QPixmap:
     canvas = QPixmap(width, height)
-    canvas.fill(QColor('#0f131b'))
+    canvas.fill(QColor(_cover_bg_color()))
     painter = QPainter(canvas)
     painter.setRenderHint(QPainter.Antialiasing)
     painter.setPen(QColor('#5d6474'))
@@ -106,7 +106,7 @@ class PlanFolderCard(QFrame):
         cover = QLabel(self)
         cover.setFixedSize(194, 272)
         cover.setPixmap(_folder_pixmap(folder, 194, 272))
-        cover.setStyleSheet('background:#0f131b; border-radius:7px;')
+        cover.setStyleSheet(f'background:{_cover_bg_color()}; border-radius:7px;')
         layout.addWidget(cover)
 
         title = StrongBodyLabel('', self)
@@ -250,7 +250,7 @@ class PlanRow(QFrame):
         cover.setFixedSize(58, 82)
         cover.setAlignment(Qt.AlignCenter)
         cover.setPixmap(_cover_pixmap(item['cover_path'] or '', 58, 82, fill=True))
-        cover.setStyleSheet('background:#0f131b; border-radius:5px;')
+        cover.setStyleSheet(f'background:{_cover_bg_color()}; border-radius:5px;')
         layout.addWidget(cover)
 
         info = QVBoxLayout()

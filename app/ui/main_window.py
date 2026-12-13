@@ -1,13 +1,14 @@
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QEasingCurve, QPointF, QRectF, QTimer, QVariantAnimation, Qt
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication, QWidget
 
 from qfluentwidgets import (
     CaptionLabel, FluentIcon, FluentWindow, InfoBar, InfoBarPosition,
-    NavigationItemPosition, qconfig,
+    NavigationItemPosition, Theme, qconfig, setTheme,
 )
 
 from app.cloud_sync import auto_backup, auto_restore
-from app.config import APP_VERSION_TEXT
+from app.config import APP_VERSION_TEXT, is_debug_build
 from app.db import Database
 from app.media_meta import seed_from_doulist_items
 from app.ui.records_page import RecordsPage
@@ -19,6 +20,8 @@ from app.ui.recycle_page import RecyclePage
 from app.ui.explore_page import ExplorePage
 from app.ui.kindle_page import KindlePage
 from app.ui.connectivity import service as connectivity_service
+from app.ui.annotation_conflicts_dialog import show_annotation_conflicts
+from app.ui.styles import LIGHT_CONTROLS_QSS
 
 
 # 页面首次点开时才实例化：一次性建 8 个页面要 200 多毫秒，多数页面启动时用不上。
@@ -34,15 +37,104 @@ _PAGE_FACTORIES = {
 }
 
 
+class _ThemeRippleOverlay(QWidget):
+    """覆盖在主窗口之上的旧主题快照层，以开关中心为圆心扩散裁切，呈现波纹展开切换效果。"""
+
+    def __init__(self, pixmap, parent: QWidget, origin: QPointF = None,
+                 to_light: bool = False):
+        super().__init__(parent)
+        self._pixmap = pixmap
+        self._to_light = bool(to_light)
+        self._progress = 0.0
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setGeometry(parent.rect())
+
+        w, h = float(self.width()), float(self.height())
+        if origin is None:
+            self._origin = QPointF(w * 0.85, h * 0.15)
+        else:
+            self._origin = QPointF(origin)
+        # 计算圆心到窗口四个角的最大距离，确保波纹最终完全覆盖整个窗口
+        ox, oy = self._origin.x(), self._origin.y()
+        self._max_radius = max(
+            (ox ** 2 + oy ** 2) ** 0.5,
+            ((w - ox) ** 2 + oy ** 2) ** 0.5,
+            (ox ** 2 + (h - oy) ** 2) ** 0.5,
+            ((w - ox) ** 2 + (h - oy) ** 2) ** 0.5,
+        ) + 12.0
+
+        self.raise_()
+        self.show()
+
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(360)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._anim.valueChanged.connect(self._on_value)
+        self._anim.finished.connect(self.deleteLater)
+        self._anim.start()
+
+    def _on_value(self, value) -> None:
+        self._progress = float(value)
+        self.update()
+
+    def stop_now(self) -> None:
+        self._anim.stop()
+        self.hide()
+        self.deleteLater()
+
+    def paintEvent(self, event) -> None:
+        if self._pixmap.isNull() or self._progress >= 1.0:
+            return
+        radius = self._max_radius * self._progress
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        # 使用 OddEvenFill 替代耗时的布尔路径求差，每帧裁切耗时降低一个量级。
+        outer = QPainterPath()
+        outer.setFillRule(Qt.OddEvenFill)
+        outer.addRect(QRectF(self.rect()))
+        outer.addEllipse(self._origin, radius, radius)
+
+        painter.save()
+        painter.setClipPath(outer)
+        painter.drawPixmap(self.rect(), self._pixmap)
+        painter.restore()
+
+        # 波纹前沿加一圈柔和微光环，随扩散逐渐消散
+        if 0.02 < self._progress < 0.96:
+            fade = (1.0 - self._progress) ** 1.4
+            ring_color = (
+                QColor(255, 255, 255, int(115 * fade))
+                if self._to_light
+                else QColor(229, 180, 95, int(125 * fade))
+            )
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(ring_color, 3.0))
+            painter.drawEllipse(self._origin, radius, radius)
+        painter.end()
+
+
 class MainWindow(FluentWindow):
     def __init__(self, db: Database = None):
         super().__init__()
         self.db = db or Database()
+        # 已解决的冲突只保留一段时间，避免本机表长期膨胀。
+        try:
+            self.db.prune_resolved_book_annotation_conflicts(days=30)
+        except Exception:
+            pass
         # 历史数据里计划/豆列条目可能缺封面（尤其从 iOS 快照恢复后），启动时顺手补一次。
         self.db.fill_item_covers_from_records()
         # 豆列条目自带的时长/页数先补进本机元数据，避免重复联网补全。
         seed_from_doulist_items(self.db)
         self.setWindowTitle('书影记录')
+        # 亮色模式采用温润纸感底色（#f3efe6），暗色模式保持原有深炭底色
+        self.setCustomBackgroundColor('#f3efe6', '#202020')
+        self._apply_window_controls_theme()
         self.resize(1280, 860)
         # 关闭页面切换时的上滑动画，避免切换后页面先偏下再跳到顶部。
         self.stackedWidget.setAnimationEnabled(False)
@@ -80,11 +172,14 @@ class MainWindow(FluentWindow):
                 position=NavigationItemPosition.TOP,
             )
 
+        self._conflict_dialog_open = False
+        self._theme_overlay = None
+        # 自动同步恢复后可能已经提醒过冲突，避免启动提醒再弹一次。
+        self._conflicts_prompted = False
         self.version_label = CaptionLabel(APP_VERSION_TEXT, self)
         self.version_label.setTextColor('#64748b', '#7f8899')
         self.version_label.setContentsMargins(22, 8, 16, 14)
         self.navigationInterface.panel.bottomLayout.addWidget(self.version_label)
-        self.setCustomBackgroundColor('#e9eef5', '#202020')
         self.navigationInterface.setExpandWidth(200)
         self.navigationInterface.expand(useAni=False)
 
@@ -99,11 +194,52 @@ class MainWindow(FluentWindow):
         self.move(screen.center() - self.rect().center())
         # 启动后稍等界面就绪，再尝试自动同步云端最新快照。
         QTimer.singleShot(1800, self._run_auto_sync)
-        # 同时后台检测一次探索空间站点连通性，进不出「探索空间」页都能拿到最新结果。
-        QTimer.singleShot(1500, self._check_explore_connectivity)
+        # Debug 环境启动时不自动探测探索空间，避免开发期间每次启动都发网络请求；
+        # 仍可在「探索空间」页手动点「检查连通性」。
+        if not is_debug_build():
+            QTimer.singleShot(1500, self._check_explore_connectivity)
         connectivity_service().finished.connect(self._on_connectivity_finished)
+        # 上次退出前未处理的冲突，启动后再提醒一次。
+        QTimer.singleShot(2600, self._show_startup_conflicts)
+
+    def switch_theme(self, light: bool, origin: QPointF = None) -> None:
+        """先截取当前主题快照覆盖窗口，再以开关位置为圆心波纹展开新主题。"""
+        target = Theme.LIGHT if light else Theme.DARK
+        if self._theme_overlay is not None:
+            try:
+                self._theme_overlay.stop_now()
+            except RuntimeError:
+                pass
+            self._theme_overlay = None
+        snapshot = self.grab()
+        self.setUpdatesEnabled(False)
+        try:
+            setTheme(target, lazy=True)
+        finally:
+            self.setUpdatesEnabled(True)
+        self._theme_overlay = _ThemeRippleOverlay(
+            snapshot, self, origin=origin, to_light=light,
+        )
+        self._theme_overlay.destroyed.connect(self._clear_theme_overlay)
+
+    def _clear_theme_overlay(self, *_) -> None:
+        self._theme_overlay = None
+
+    def resizeEvent(self, event) -> None:
+        if self._theme_overlay is not None:
+            try:
+                self._theme_overlay.stop_now()
+            except RuntimeError:
+                pass
+            self._theme_overlay = None
+        super().resizeEvent(event)
+
+    def _apply_window_controls_theme(self) -> None:
+        from qfluentwidgets import isDarkTheme
+        self.stackedWidget.setStyleSheet('' if isDarkTheme() else LIGHT_CONTROLS_QSS)
 
     def _on_theme_changed(self) -> None:
+        self._apply_window_controls_theme()
         for name in ('movie_page', 'book_page', 'kindle_page'):
             page = self._pages.get(name)
             if page is not None:
@@ -151,6 +287,12 @@ class MainWindow(FluentWindow):
             if page is not None:
                 page.mark_dirty()
 
+    def refresh_conflict_state(self) -> None:
+        """本机导入/解决冲突后，同步刷新设置页已经显示的冲突按钮。"""
+        page = self._pages.get('data_page')
+        if page is not None:
+            page.refresh_conflict_state()
+
     def _schedule_auto_backup(self, delay: int = 30000) -> None:
         if self.db.get_setting('cloud_sync_auto_backup') != '1':
             return
@@ -186,6 +328,24 @@ class MainWindow(FluentWindow):
                             parent=self, position=InfoBarPosition.TOP_RIGHT,
                             duration=5000)
 
+    def _show_startup_conflicts(self) -> None:
+        if self._conflicts_prompted:
+            return
+        self._show_open_conflicts()
+
+    def _show_open_conflicts(self) -> None:
+        if self._conflict_dialog_open:
+            return
+        self._conflicts_prompted = True
+        self._conflict_dialog_open = True
+        try:
+            show_annotation_conflicts(self.db, self)
+        finally:
+            self._conflict_dialog_open = False
+            page = self._pages.get('data_page')
+            if page is not None:
+                page.refresh_sync()
+
     def _run_auto_sync(self) -> None:
         result = auto_restore(self.db)
         if not result:
@@ -204,6 +364,12 @@ class MainWindow(FluentWindow):
             f"启动时检测到更新的快照，已恢复 {counts.get('records', 0)} 条记录。",
             parent=self, position=InfoBarPosition.TOP_RIGHT, duration=8000,
         )
+        if result.get('notes_error'):
+            InfoBar.warning(
+                '笔记合并未完成', str(result['notes_error']), parent=self,
+                position=InfoBarPosition.TOP_RIGHT, duration=7000,
+            )
+        QTimer.singleShot(0, self._show_open_conflicts)
 
     def closeEvent(self, event) -> None:
         # 退出前落一次自动备份，避免刚改完就退出导致云端落后。

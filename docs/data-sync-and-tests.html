@@ -111,7 +111,7 @@
 <body>
 <div class="wrap">
 <h1>书影记录 · 数据结构与单元测试</h1>
-<p class="sub">SQLite 主库（14 张表 / 12 个索引） · 云快照与 iOS v1.3 侧车 · 本地书库 / Kindle 本机隔离 · 问题复盘与 unittest（14 项）</p>
+<p class="sub">SQLite 主库（16 张表 / 16 个索引） · 云快照与 iOS v1.3 侧车 · 本地书库 / Kindle / 图书笔记 · 本机隔离 · 问题复盘与 unittest（39 项）</p>
 
 <div class="tabs">
   <button type="button" class="active" onclick="show(0)">① 存储总览</button>
@@ -126,9 +126,9 @@
 <div class="panel active" id="p0">
   <h2>存储分层</h2>
   <div class="stat-row">
-    <div class="stat"><b>14</b><span>SQLite 数据表</span></div>
-    <div class="stat"><b>12</b><span>显式查询索引</span></div>
-    <div class="stat"><b>3</b><span>本机专属表（不上云）</span></div>
+    <div class="stat"><b>16</b><span>SQLite 数据表</span></div>
+    <div class="stat"><b>16</b><span>显式查询索引</span></div>
+    <div class="stat"><b>5</b><span>本机专属表（不上云）</span></div>
     <div class="stat"><b>v1.3</b><span>iOS 侧车兼容协议</span></div>
   </div>
 
@@ -173,7 +173,7 @@
     </table>
   </div>
 
-  <h2>表清单（14 张）</h2>
+  <h2>表清单（16 张）</h2>
   <div class="card">
     <table>
       <tr><th style="width:120px">分组</th><th style="width:190px">表名</th><th style="width:210px">主键 / 业务唯一键</th><th style="width:110px">云同步</th><th>用途</th></tr>
@@ -276,13 +276,13 @@
         <td>从 <code>My Clippings.txt</code> 导入的 Kindle 标注、笔记与书签</td>
       </tr>
     </table>
-    <div class="note"><b>本机隔离设计</b>：<code>local_books</code>、<code>kindle_transfers</code>、<code>kindle_clippings</code> 三张表属于 <code>LOCAL_ONLY_TABLES</code>，因为其中包含当前设备的本地文件路径与 USB/邮件传输日志，既不参与云同步指纹 <code>state_id</code>，写出快照前会被清空，云恢复后自动从本机恢复前备份还原。</div>
+    <div class="note"><b>本机隔离设计</b>：<code>local_books</code>、<code>kindle_transfers</code>、<code>kindle_clippings</code>、<code>book_annotations</code>、<code>book_annotation_conflicts</code> 五张表属于 <code>LOCAL_ONLY_TABLES</code>，因为其中包含当前设备的本地文件路径、USB/邮件传输日志与个人笔记；既不参与云同步指纹 <code>state_id</code>，写出快照前会被清空，云恢复后自动从本机恢复前备份还原。笔记内容另通过 <code>notes/book_notes_*.json</code> 合并同步。</div>
   </div>
 </div>
 
 <!-- ======================== TAB 1: SQLite 表结构 ======================== -->
 <div class="panel" id="p1">
-  <h2>SQLite 表结构（14 张）</h2>
+  <h2>SQLite 表结构（16 张）</h2>
   <p class="muted">定义位于 <code>app/db.py</code> 的 <code>SCHEMA</code>，旧版本数据库与旧云快照在 <code>Database._init_schema()</code> 中自动补列与迁移。</p>
 
   <div class="tbl-grid">
@@ -461,7 +461,7 @@
         <tr class="pk"><td class="mono">key<span class="pk-tag">PK</span></td><td class="mono">TEXT</td><td>配置键（如 <code>douban_id</code>、<code>explore_sites</code>、<code>theme</code>、<code>kindle_*</code>）</td></tr>
         <tr><td class="mono">value</td><td class="mono">TEXT</td><td>字符串或 JSON 值，默认空串</td></tr>
       </table>
-      <div class="tbl-foot"><div><b>同步规则</b><code>LOCAL_SETTING_KEYS</code>（22 键）不进云快照；<code>snapshot_marks_version</code> 仅在快照中存在</div></div>
+      <div class="tbl-foot"><div><b>同步规则</b><code>LOCAL_SETTING_KEYS</code>（24 键）不进云快照；<code>snapshot_marks_version</code> 仅在快照中存在</div></div>
     </div>
 
     <div class="tbl-card">
@@ -489,8 +489,8 @@
     </div>
 
     <!-- Group 5: 本地书库与 Kindle -->
-    <div class="group-h"><span class="dot-badge" style="background:#f85149"></span><span>本地书库与 Kindle · 本机隔离</span><span class="group-count">3 张</span></div>
-    <div class="group-desc">均属于 <code>LOCAL_ONLY_TABLES</code>：包含当前设备的本地文件路径与 USB/SMTP 传输记录，不上传云快照，云恢复时自动保留本机数据。</div>
+    <div class="group-h"><span class="dot-badge" style="background:#f85149"></span><span>本地书库与 Kindle · 本机隔离</span><span class="group-count">5 张</span></div>
+    <div class="group-desc">均属于 <code>LOCAL_ONLY_TABLES</code>：包含当前设备的本地文件路径、USB/SMTP 传输记录与图书笔记，不上传数据库快照，云恢复时自动保留本机数据；笔记另通过 notes JSON 合并同步。</div>
 
     <div class="tbl-card" style="grid-column:1/-1">
       <div class="tbl-head"><span class="tbl-name">local_books<span class="local-tag">LOCAL ONLY</span></span><span class="tbl-purpose">本地电子书库（20 列）</span></div>
@@ -552,12 +552,49 @@
         <div><b>索引</b><code>idx_kindle_clippings_title(title)</code> · <code>idx_kindle_clippings_kind(kind)</code></div>
       </div>
     </div>
+    <div class="tbl-card" style="grid-column:1/-1">
+      <div class="tbl-head"><span class="tbl-name">book_annotations<span class="local-tag">LOCAL ONLY</span></span><span class="tbl-purpose">Apple Books / 统一图书笔记（17 列）</span></div>
+      <table>
+        <tr><th style="width:170px">字段</th><th style="width:130px">类型</th><th>说明</th></tr>
+        <tr class="pk"><td class="mono">id<span class="pk-tag">PK</span></td><td class="mono">INTEGER</td><td>自增主键</td></tr>
+        <tr><td class="mono">source / source_id</td><td class="mono">TEXT NOT NULL</td><td>来源（<code>apple_books</code>）与源标注 UUID；<code>UNIQUE(source, source_id)</code></td></tr>
+        <tr><td class="mono">asset_id</td><td class="mono">TEXT</td><td>Apple Books asset ID，用于把同一本书的多条标注聚合到一起</td></tr>
+        <tr><td class="mono">record_id / local_book_id</td><td class="mono">INTEGER</td><td>绑定的读书记录与本地书；允许为 0，未绑定条目仍可在「全部图书笔记」查看和手动绑定</td></tr>
+        <tr><td class="mono">title / authors</td><td class="mono">TEXT</td><td>从 BKLibrary 映射的书名与作者，用于重新绑定本机记录</td></tr>
+        <tr><td class="mono">kind</td><td class="mono">TEXT</td><td><code>highlight</code> / <code>note</code> / <code>bookmark</code> / <code>position</code> / <code>annotation</code></td></tr>
+        <tr><td class="mono">selected_text / note</td><td class="mono">TEXT</td><td>划线原文与用户文字笔记；只有存在文字内容的条目进入阅读列表</td></tr>
+        <tr><td class="mono">location</td><td class="mono">TEXT</td><td>Apple Books CFI / location，不伪造页码</td></tr>
+        <tr><td class="mono">created_at / modified_at</td><td class="mono">TEXT</td><td>Apple Core Data 时间转换为本地时间后的创建/修改时间</td></tr>
+        <tr><td class="mono">fingerprint / imported_at</td><td class="mono">TEXT</td><td>内容指纹与本机导入时间</td></tr>
+        <tr><td class="mono">deleted_at</td><td class="mono">TEXT</td><td>预留软删除字段</td></tr>
+      </table>
+      <div class="tbl-foot">
+        <div><b>唯一约束</b><code>UNIQUE(source, source_id)</code></div>
+        <div><b>索引</b><code>idx_book_annotations_record(record_id, created_at DESC)</code> · <code>idx_book_annotations_local(local_book_id)</code> · <code>idx_book_annotations_asset(asset_id)</code></div>
+      </div>
+    </div>
+    <div class="tbl-card" style="grid-column:1/-1">
+      <div class="tbl-head"><span class="tbl-name">book_annotation_conflicts<span class="local-tag">LOCAL ONLY</span></span><span class="tbl-purpose">同一 source_id 的笔记版本冲突（12 列）</span></div>
+      <table>
+        <tr><th style="width:190px">字段</th><th style="width:130px">类型</th><th>说明</th></tr>
+        <tr class="pk"><td class="mono">id<span class="pk-tag">PK</span></td><td class="mono">INTEGER</td><td>自增主键</td></tr>
+        <tr><td class="mono">annotation_id</td><td class="mono">INTEGER</td><td>对应的 <code>book_annotations.id</code>；恢复本机版本时写回</td></tr>
+        <tr><td class="mono">source / source_id / asset_id / title</td><td class="mono">TEXT</td><td>来源、Apple 标注 UUID、asset ID 与书名，用于冲突列表展示</td></tr>
+        <tr><td class="mono">local_text / local_note</td><td class="mono">TEXT</td><td>合并前本机版本的划线原文与文字笔记</td></tr>
+        <tr><td class="mono">incoming_text / incoming_note</td><td class="mono">TEXT</td><td>本次从其他设备合并进来的版本（默认已应用到主表）</td></tr>
+        <tr><td class="mono">detected_at / resolved_at</td><td class="mono">TEXT</td><td>冲突发现时间与处理时间；<code>resolved_at</code> 为空表示待处理</td></tr>
+      </table>
+      <div class="tbl-foot">
+        <div><b>处理入口</b>「全部图书笔记 → 冲突」保留本机或采用云端</div>
+        <div><b>索引</b><code>idx_book_annotation_conflicts_open(resolved_at, id DESC)</code></div>
+      </div>
+    </div>
   </div>
 </div>
 
 <!-- ======================== TAB 2: 索引与表关系 ======================== -->
 <div class="panel" id="p2">
-  <h2>显式索引（12 个）</h2>
+  <h2>显式索引（16 个）</h2>
   <div class="card">
     <table>
       <tr><th style="width:270px">索引名</th><th style="width:150px">所属表</th><th style="width:270px">索引列</th><th>服务场景</th></tr>
@@ -573,6 +610,10 @@
       <tr><td class="mono">idx_kindle_transfers_book</td><td class="mono">kindle_transfers</td><td class="mono">(book_id, id DESC)</td><td>按书查最近一次推送记录与传输历史</td></tr>
       <tr><td class="mono">idx_kindle_clippings_title</td><td class="mono">kindle_clippings</td><td class="mono">(title)</td><td>详情页统计某本书的标注数量与筛选标注</td></tr>
       <tr><td class="mono">idx_kindle_clippings_kind</td><td class="mono">kindle_clippings</td><td class="mono">(kind)</td><td>按标注 / 笔记 / 书签类型筛选</td></tr>
+      <tr><td class="mono">idx_book_annotations_record</td><td class="mono">book_annotations</td><td class="mono">(record_id, created_at DESC)</td><td>读书记录详情按时间读取笔记</td></tr>
+      <tr><td class="mono">idx_book_annotations_local</td><td class="mono">book_annotations</td><td class="mono">(local_book_id)</td><td>本地书详情合并 Kindle / Apple Books 笔记</td></tr>
+      <tr><td class="mono">idx_book_annotations_asset</td><td class="mono">book_annotations</td><td class="mono">(asset_id)</td><td>按 Apple Books asset 聚合、去重与绑定</td></tr>
+      <tr><td class="mono">idx_book_annotation_conflicts_open</td><td class="mono">book_annotation_conflicts</td><td class="mono">(resolved_at, id DESC)</td><td>按时间读取未处理的笔记版本冲突</td></tr>
     </table>
     <div class="note"><b>无 SQLite 触发器</b>：本项目不使用数据库触发器维护修订号或同步队列；变更感知由云同步层按业务表逐行计算的 SHA-256 逻辑指纹 <code>state_id</code> 统一完成。另含各表 <code>PRIMARY KEY</code> / <code>UNIQUE</code> 自动生成的隐式唯一索引。</div>
   </div>
@@ -601,7 +642,7 @@
 
     <div class="rel-card">
       <div class="rel-title">local_books ↔ records / kindle_transfers / kindle_clippings</div>
-      <div class="rel-body"><code>local_books.record_id</code> 可选逻辑关联 <code>records.id</code>；<code>kindle_transfers.book_id</code> 关联 <code>local_books.id</code>；<code>kindle_clippings</code> 按标准化书名与本地书籍聚合展示。三张本机表与云同步完全解耦。</div>
+      <div class="rel-body"><code>local_books.record_id</code> 可选逻辑关联 <code>records.id</code>；<code>kindle_transfers.book_id</code> 关联 <code>local_books.id</code>；<code>kindle_clippings</code> 和 <code>book_annotations</code> 按标准化书名与本地书籍聚合展示。四张本机表与数据库快照解耦，笔记通过独立 notes JSON 同步。</div>
     </div>
 
     <div class="rel-card">
@@ -621,7 +662,9 @@
 ├── douban_trace_20261211_091027_ece5_manual.db        # 手动快照（每台设备手动保留 2 份）
 ├── .douban_trace_...db.icloud                         # iCloud 未下载占位（参与保留计数，恢复前提示先下载）
 ├── latest.json                                        # 最新快照清单（设备/版本/各表计数/SHA-256）
-└── devices.json                                       # 设备标记（sha1(hostname)[:4]）到可读名称的映射</pre>
+├── devices.json                                       # 设备标记（sha1(hostname)[:4]）到可读名称的映射
+└── notes/
+    └── book_notes_<设备标记>.json                     # 图书笔记合并同步（不随 SQLite 快照恢复）</pre>
 
   <div class="two">
     <div class="card">
@@ -644,30 +687,43 @@
     </div>
   </div>
 
+  <h2>图书笔记同步（<code>app/note_sync.py</code>）</h2>
+  <div class="card">
+    <p class="small muted" style="margin-top:0"><code>book_annotations</code> 与 <code>kindle_clippings</code> 不写进 SQLite 快照；笔记使用独立的 <code>notes/book_notes_<设备标记>.json</code> 按设备写入，再由各设备读取合并。</p>
+    <table>
+      <tr><th style="width:180px">项目</th><th>规则</th></tr>
+      <tr><td><b>写入</b></td><td>每台设备只写自己的 JSON 文件，原子替换；不覆盖其他设备文件。</td></tr>
+      <tr><td><b>合并</b></td><td>同一 <code>source + source_id</code> 内容不同会写入 <code>book_annotation_conflicts</code>，同步/恢复结束后若存在冲突会自动弹窗；冲突按书名分组，选中本机/远端内容后统一应用，也可在「应用设置 → 云同步 → 笔记冲突」处理；不同 ID 但内容完全一致才去重；有任何差异都保留并合并。随备份/恢复自动执行。</td></tr>
+      <tr><td><b>绑定</b></td><td>不导出本机 <code>record_id</code> / <code>local_book_id</code>，合并后按书名重新绑定读书记录与本地书。</td></tr>
+      <tr><td><b>内容</b></td><td>Apple Books 的划线/笔记/书签位置，以及 Kindle <code>My Clippings</code> 条目。</td></tr>
+      <tr><td><b>入口</b></td><td>不单独提供入口：生成快照时自动写出本机 notes JSON；恢复快照后自动合并所有设备的 notes JSON。</td></tr>
+    </table>
+  </div>
+
   <h2>本机隔离白名单（<code>app/cloud_sync.py</code>）</h2>
   <div class="card">
     <table>
       <tr><th style="width:210px">隔离集合</th><th style="width:120px">规模</th><th>内容与行为</th></tr>
       <tr>
         <td class="mono">LOCAL_ONLY_TABLES</td>
-        <td>3 张表</td>
-        <td><code>local_books</code>、<code>kindle_transfers</code>、<code>kindle_clippings</code>。不计入 <code>state_id</code>；写出云快照前清空；云恢复后由 <code>_restore_local_only_tables()</code> 从恢复前备份逐表复原。</td>
+        <td>5 张表</td>
+        <td><code>local_books</code>、<code>kindle_transfers</code>、<code>kindle_clippings</code>、<code>book_annotations</code>、<code>book_annotation_conflicts</code>。不计入 <code>state_id</code>；写出云快照前清空；云恢复后由 <code>_restore_local_only_tables()</code> 从恢复前备份逐表复原。笔记内容另走 <code>notes/book_notes_*.json</code> 合并同步。</td>
       </tr>
       <tr>
         <td class="mono">LOCAL_SETTING_KEYS</td>
-        <td>22 个键</td>
+        <td>24 个键</td>
         <td>写出快照前从快照 <code>settings</code> 中删除，不上传：<br>
-        <code>douban_cookie</code>、<code>book_library_dir</code>、<code>cloud_sync_dir</code>、<code>cloud_sync_last_state</code>、<code>cloud_sync_last_time</code>、<code>cloud_sync_last_snapshot</code>、<code>cloud_sync_auto_backup</code>、<code>cloud_sync_auto_sync</code>、<code>sync_mode</code>、<code>theme</code>、<code>report_theme</code>、<code>display_avatar</code>、<code>kindle_preset</code>、<code>kindle_auto_optimize_import</code>、<code>kindle_auto_send_missing</code>、<code>kindle_smtp_host</code>、<code>kindle_smtp_port</code>、<code>kindle_smtp_user</code>、<code>kindle_smtp_sender</code>、<code>kindle_smtp_receiver</code>、<code>kindle_smtp_ssl</code>、<code>kindle_smtp_password_dpapi</code></td>
+        <code>douban_cookie</code>、<code>book_library_dir</code>、<code>cloud_sync_dir</code>、<code>cloud_sync_last_state</code>、<code>cloud_sync_last_time</code>、<code>cloud_sync_last_snapshot</code>、<code>cloud_sync_auto_backup</code>、<code>cloud_sync_auto_sync</code>、<code>sync_mode</code>、<code>theme</code>、<code>report_theme</code>、<code>display_avatar</code>、<code>kindle_preset</code>、<code>kindle_auto_optimize_import</code>、<code>kindle_auto_send_missing</code>、<code>kindle_smtp_host</code>、<code>kindle_smtp_port</code>、<code>kindle_smtp_user</code>、<code>kindle_smtp_sender</code>、<code>kindle_smtp_receiver</code>、<code>kindle_smtp_ssl</code>、<code>kindle_smtp_password_dpapi</code>、<code>apple_annotations_path</code>、<code>apple_library_path</code></td>
       </tr>
       <tr>
         <td class="mono">PRESERVE_ON_RESTORE</td>
-        <td>17 个键</td>
+        <td>19 个键</td>
         <td>云恢复前读取本机值并在覆盖后写回（排除 <code>cloud_sync_last_*</code> 与自动开关簿记，保留 Cookie、书库目录、同步目录、主题、头像与全部 Kindle/自动规则/SMTP 本机配置）。</td>
       </tr>
       <tr>
         <td class="mono">COUNT_TABLES</td>
         <td>10 张表</td>
-        <td><code>latest.json</code> 统计行数的业务表：<code>records</code>（另拆 <code>records_movie</code> / <code>records_book</code>）、<code>doulists</code>、<code>doulist_items</code>、<code>plan_folders</code>、<code>plan_items</code>、<code>book_words</code>、<code>book_meta</code>、<code>movie_meta</code>、<code>ignored_subjects</code>、<code>purged_records</code>。</td>
+        <td><code>latest.json</code> 统计行数的业务表：<code>records</code>（另拆 <code>records_movie</code> / <code>records_book</code>）、<code>doulists</code>、<code>doulist_items</code>、<code>plan_folders</code>、<code>plan_items</code>、<code>book_words</code>、<code>book_meta</code>、<code>movie_meta</code>、<code>ignored_subjects</code>、<code>purged_records</code>；另外把本机可读笔记数量（Apple 标注 + Kindle 标注/笔记）写入 <code>counts.book_annotations</code> 和侧车 <code>bookAnnotations</code>，但笔记表本身不进快照。</td>
       </tr>
     </table>
   </div>
@@ -705,6 +761,9 @@
     <div>Kindle 标注与去重</div>
     <div><code>My Clippings.txt</code> 解析支持 UTF-8 BOM、中文/英文模板与书名末尾嵌套括号作者（如 <code>书名 (作者 (译者))</code>）；入库通过 <code>fingerprint UNIQUE</code> 幂等去重。设备书籍扫描自动跳过 <code>.sdr</code> 侧车目录，且空标准化标题键不会参与模糊匹配。</div>
 
+    <div>图书笔记与冲突</div>
+    <div>Apple Books 标注以 <code>ZANNOTATIONUUID</code>（缺失时回退内容指纹）作为 <code>source_id</code>，Kindle 使用 <code>fingerprint</code>；同一 <code>source_id</code> 内容不同写入 <code>book_annotation_conflicts</code>，同一「本机内容 + 远端内容」组合只提示一次，选择「保留本机」后后续同步不再覆盖。Apple 重新导入保留本机编辑；<code>notes/*.json</code> 只导出有正文/笔记的条目，恢复或导出时先读完文件再合并，只有数据库完全没有可读笔记（重装/换库）时才用本机文件补全。</div>
+
     <div>凭据与敏感信息</div>
     <div>豆瓣登录 Cookie 仅存于本机 <code>settings.douban_cookie</code> 且被 <code>LOCAL_SETTING_KEYS</code> 排除出云快照；Kindle SMTP 密码在 macOS 存系统 Keychain（不落库、不进 argv）、在 Windows 经 DPAPI 加密后存本机库且不上云。</div>
 
@@ -718,7 +777,7 @@
   <h2>自动化单元测试概览</h2>
   <div class="stat-row">
     <div class="stat"><b>2</b><span>unittest 测试文件</span></div>
-    <div class="stat"><b>14</b><span>自动化测试用例</span></div>
+    <div class="stat"><b>39</b><span>自动化测试用例</span></div>
     <div class="stat"><b>0</b><span>额外测试框架依赖</span></div>
     <div class="stat"><b>CI</b><span>已接入编译与单测</span></div>
   </div>
@@ -729,7 +788,7 @@
 .venv/bin/python -m compileall -q app main.py packaging tools tests</pre>
   </div>
 
-  <h2>已沉淀的问题场景与回归用例（14 项）</h2>
+  <h2>已沉淀的问题场景与回归用例（39 项）</h2>
   <div class="tbl-grid">
     <!-- Group A: Kindle 标注与 EPUB 解析 -->
     <div class="group-h"><span class="dot-badge" style="background:#58a6ff"></span><span>Kindle 标注与 EPUB 解析</span><span class="group-count">3 项</span></div>
@@ -833,21 +892,55 @@
 
     <!-- Group D: 云同步本机隔离 -->
     <div class="group-h"><span class="dot-badge" style="background:#2ea043"></span><span>云同步本机隔离</span><span class="group-count">1 项</span></div>
-    <div class="group-desc">确保新增本地书库 / Kindle 标注不触发无意义的云快照上传，且从云端恢复快照时不会冲掉本机书库数据。</div>
+    <div class="group-desc">确保新增本地书库 / Kindle 标注 / 图书笔记不触发无意义的云快照上传，且从云端恢复快照时不会冲掉本机数据。</div>
 
     <div class="rel-card issue-card" style="grid-column:1/-1">
       <div class="rel-title">本机专属表不上云且恢复后自动复原</div>
-      <div class="rel-body">向 <code>local_books</code> 与 <code>kindle_clippings</code> 写入数据不改变云同步指纹 <code>state_id</code>；模拟云恢复覆盖主库后，<code>_restore_local_only_tables()</code> 完整还原全部本机表。</div>
+      <div class="rel-body">向 <code>local_books</code>、<code>kindle_clippings</code>、<code>book_annotations</code> 写入数据不改变云同步指纹 <code>state_id</code>；模拟云恢复覆盖主库后，<code>_restore_local_only_tables()</code> 完整还原全部本机表。</div>
       <div class="case-detail">
-        <p><b>遇到场景</b>：用户新增本地电子书与 Kindle 标注后检查云同步状态，随后执行一次云端快照恢复（云端快照中的 3 张本机表为空）。</p>
-        <p><b>要解决的问题</b>：写入前后的 <code>state_id(db.path)</code> 必须严格相等；恢复时从恢复前备份把 <code>local_books</code>、<code>kindle_transfers</code>、<code>kindle_clippings</code> 全部写回，恢复后本地书与标注条数均保持不变。</p>
+        <p><b>遇到场景</b>：用户新增本地电子书与 Kindle 标注后检查云同步状态，随后执行一次云端快照恢复（云端快照中的 5 张本机表为空）。</p>
+        <p><b>要解决的问题</b>：写入前后的 <code>state_id(db.path)</code> 必须严格相等；恢复时从恢复前备份把 <code>local_books</code>、<code>kindle_transfers</code>、<code>kindle_clippings</code>、<code>book_annotations</code>、<code>book_annotation_conflicts</code> 全部写回，恢复后本地书、标注与笔记条数均保持不变。</p>
       </div>
       <span class="status auto">unittest · test_cloud_sync_local_only_isolation_and_restore</span>
       <span class="test-time">tests/test_kindle.py</span>
     </div>
 
-    <!-- Group E: 报告与海报墙 -->
-    <div class="group-h"><span class="dot-badge" style="background:#d2a8ff"></span><span>报告生成与海报墙</span><span class="group-count">5 项</span></div>
+    <!-- Group E: 图书笔记与多设备笔记同步 -->
+    <div class="group-h"><span class="dot-badge" style="background:#39c5cf"></span><span>图书笔记与多设备笔记同步</span><span class="group-count">22 项</span></div>
+    <div class="group-desc">覆盖 Apple Books 数据库解析、Kindle 笔记去重/编辑/重导入、书名匹配、未绑定笔记、冲突解决、notes JSON 合并与快照恢复的空库/外来快照/删除保护。</div>
+
+    <div class="rel-card issue-card" style="grid-column:1/-1">
+      <div class="rel-title">笔记与冲突回归用例</div>
+      <div class="rel-body"><code>tests/test_kindle.py</code> 中新增的 22 个笔记相关用例。</div>
+      <table>
+        <tr><th style="width:420px">用例</th><th>覆盖点</th></tr>
+        <tr><td class="mono">test_apple_books_import_and_schema_variant</td><td>合成 AEAnnotation/BKLibrary 导入；缺少 UUID / asset 列时回退 fingerprint；已删除标注跳过。</td></tr>
+        <tr><td class="mono">test_apple_books_path_is_local_only</td><td><code>apple_annotations_path</code> / <code>apple_library_path</code> 属于本机设置，不进云快照。</td></tr>
+        <tr><td class="mono">test_book_notes_cross_source_dedupe_keeps_same_source_duplicates</td><td>Apple 与 Kindle 完全相同的划线只保留 Apple；同来源重复划线仍保留。</td></tr>
+        <tr><td class="mono">test_kindle_title_lookup_does_not_match_content_or_similar_titles</td><td>Kindle 笔记按书名匹配：正文里出现书名不算，`三体` 不会串到 `三体Ⅱ`。</td></tr>
+        <tr><td class="mono">test_annotation_empty_asset_group_does_not_include_other_assets</td><td>未关联 asset 的分组只取 <code>asset_id=''</code> 的笔记，不吞并其他书。</td></tr>
+        <tr><td class="mono">test_kindle_reimport_after_edit_keeps_single_row</td><td>编辑过的 Kindle 笔记按 <code>title + kind + location</code> 认领，重新导入不产生重复行。</td></tr>
+        <tr><td class="mono">test_export_does_not_resurrect_deleted_kindle_clipping</td><td>删除 Kindle 笔记后导出不会从本机 notes 文件回灌。</td></tr>
+        <tr><td class="mono">test_restore_does_not_resurrect_deleted_kindle_clipping</td><td>正常恢复不会复活已删除的 Kindle 笔记。</td></tr>
+        <tr><td class="mono">test_export_recovers_own_notes_file_into_empty_db</td><td>重装/换库后数据库为空时，从本机 notes 文件补回笔记。</td></tr>
+        <tr><td class="mono">test_restore_keeps_own_notes_after_db_loss</td><td>数据库丢失后恢复仍能取回本机 Apple 与 Kindle 笔记。</td></tr>
+        <tr><td class="mono">test_restore_keeps_local_notes_without_self_conflict</td><td>恢复时本机旧文件不会与本机新编辑产生自冲突。</td></tr>
+        <tr><td class="mono">test_note_sync_conflict_and_local_resolution</td><td>同一 <code>source_id</code> 内容不同写入冲突，保留本机后主行恢复。</td></tr>
+        <tr><td class="mono">test_reimport_preserves_local_edit_and_records_conflict</td><td>Apple 重新导入保留本机编辑并记录冲突，采用远端后写回。</td></tr>
+        <tr><td class="mono">test_apple_reimport_after_keep_local_does_not_recreate_conflict</td><td>选择保留本机后，Apple 再次导入不重复弹同一冲突。</td></tr>
+        <tr><td class="mono">test_resolved_conflict_does_not_reappear_on_next_import</td><td>已处理冲突组合在后续同步中不再提示、不再覆盖本机。</td></tr>
+        <tr><td class="mono">test_resolve_conflict_keep_both_keeps_local_copy</td><td>两个都保留：主行落到远端，本机旧版本作为 <code>#conflict-</code> 副本。</td></tr>
+        <tr><td class="mono">test_prune_resolved_conflict_rows</td><td>已解决冲突按 30 天保留期清理。</td></tr>
+        <tr><td class="mono">test_backup_with_foreign_latest_snapshot_only_exports_notes</td><td>最新快照来自其他设备时只更新 notes 文件，不覆盖对方快照。</td></tr>
+        <tr><td class="mono">test_backup_creates_snapshot_for_own_latest_when_notes_change</td><td>本机最新快照且仅笔记变化时补生成快照，便于其他设备合并。</td></tr>
+        <tr><td class="mono">test_snapshot_counts_include_recovered_notes</td><td>清单/侧车笔记数与导出条数一致，包含重装后补回的笔记。</td></tr>
+        <tr><td class="mono">test_sidecar_notes_count_reads_tail_and_head</td><td>侧车笔记数支持尾部 64KB 快速读取与头/中部回退扫描。</td></tr>
+        <tr><td class="mono">test_ensure_asin_fills_empty_exth_record_stably</td><td>空 EXTH 113 记录补稳定 ASIN，重复调用结果一致。</td></tr>
+      </table>
+    </div>
+
+    <!-- Group F: 报告与海报墙 -->
+    <div class="group-h"><span class="dot-badge" style="background:#d2a8ff"></span><span>报告生成与海报墙</span><span class="group-count">8 项</span></div>
     <div class="group-desc">覆盖海报墙全尺寸零重叠与零截断布局、智能裁切/模糊衬底、SQLite 元数据优先读取、端到端报告生成与全宽精准裁边。</div>
 
     <div class="rel-card issue-card">
@@ -894,6 +987,20 @@
       <span class="test-time">tests/test_reports_and_poster_wall.py</span>
     </div>
 
+    <div class="rel-card issue-card">
+      <div class="rel-title">题材分隔符兼容空格与斜杠</div>
+      <div class="rel-body"><code>parse_genres()</code> 同时支持空格、斜杠与混合分隔的题材字符串，避免报告偏好统计漏项。</div>
+      <span class="status auto">unittest · test_parse_genres_supports_space_and_slash_separators</span>
+      <span class="test-time">tests/test_reports_and_poster_wall.py</span>
+    </div>
+
+    <div class="rel-card issue-card">
+      <div class="rel-title">TOP 5 大格与重复作品分散</div>
+      <div class="rel-body">评分最高的 TOP 5 使用更大格；重复作品补位时仍保持较大间距，避免海报墙看起来重复。</div>
+      <span class="status auto">unittest · test_poster_wall_top5_are_larger_and_duplicates_stay_far_apart</span>
+      <span class="test-time">tests/test_reports_and_poster_wall.py</span>
+    </div>
+
     <div class="rel-card issue-card" style="grid-column:1/-1">
       <div class="rel-title">PNG 长图全宽精准裁边（不漏窄页脚）</div>
       <div class="rel-body"><code>_trim_report_image()</code> 改用 Pillow 全宽像素差分检测，保留极窄居中页脚并裁去底部多余空白。</div>
@@ -904,9 +1011,20 @@
       <span class="status auto">unittest · test_trim_report_image_preserves_narrow_centered_footer</span>
       <span class="test-time">tests/test_reports_and_poster_wall.py（需 PySide6）</span>
     </div>
+
+    <div class="rel-card issue-card" style="grid-column:1/-1">
+      <div class="rel-title">报告排名加权与短评精选对齐 iOS v31</div>
+      <div class="rel-body">主榜单采用 <code>评分×100 + sqrt(min(2000, 去空白字数))×2.0</code>（星级绝对主导，同星级按评论详略，最后按日期兜底）；短评精选仅取非空短评前 5 条。</div>
+      <div class="case-detail">
+        <p><b>遇到场景</b>：4★ 长评不应超越 5★ 无评，超长评论需封顶 2000 字，纯空白短评不应混入短评精选，且海报墙与月/年历代表封面需与移动端保持同一套权重。</p>
+        <p><b>要解决的问题</b>：验证 <code>_rank_score()</code> / <code>_rank_key()</code> 权重边界、2000 字封顶、同分按日期倒序，以及 <code>_render_quotes()</code> 仅输出前 5 条非空短评。</p>
+      </div>
+      <span class="status auto">unittest · test_rank_score_and_quotes_align_with_ios_v31</span>
+      <span class="test-time">tests/test_reports_and_poster_wall.py</span>
+    </div>
   </div>
 
-  <div class="note safe"><b>当前覆盖与边界</b>：<code>tests/test_kindle.py</code>（9 项）与 <code>tests/test_reports_and_poster_wall.py</code>（5 项，其中 1 项需 PySide6）共 <b>14 个自动化用例</b>（标准库 <code>unittest</code>，无需网络）。涉及真实硬件或操作系统特性的场景——如 Kindle USB 挂载与弹出、macOS Keychain / Windows DPAPI 凭据读写、SMTP 外网投递、PySide6 窗口交互与安装包构建——由手工验证与 GitHub Actions 构建流水线补充覆盖。</div>
+  <div class="note safe"><b>当前覆盖与边界</b>：<code>tests/test_kindle.py</code>（31 项）与 <code>tests/test_reports_and_poster_wall.py</code>（8 项，其中 1 项需 PySide6）共 <b>39 个自动化用例</b>（标准库 <code>unittest</code>，无需网络）。涉及真实硬件或操作系统特性的场景——如 Kindle USB 挂载与弹出、macOS Keychain / Windows DPAPI 凭据读写、SMTP 外网投递、PySide6 窗口交互与安装包构建——由手工验证与 GitHub Actions 构建流水线补充覆盖。</div>
 </div>
 </div>
 

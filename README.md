@@ -11,9 +11,10 @@
 
 - **同步豆瓣**：观影/读书、想看/想读、豆列与封面一次拉取到本地，支持全量 / 增量三种同步方式。
 - **本地优先**：本地改过的日期、评分、短评不会被同步覆盖；手动添加的记录也不会被同步删除。
+- **图书笔记**：导入 Apple Books（AEAnnotation/BKLibrary）与 Kindle `My Clippings.txt` 的划线、笔记和书签，按书名绑定读书记录与本地书；支持合并去重、搜索高亮、编辑/删除、Markdown 导出，多设备冲突可选择保留本机、采用远端或两个都保留。
 - **沉浸浏览**：按本地生效日期分组的海报墙，支持搜索、日期跳转、状态切换、卡片级编辑与换源。
 - **豆列与计划**：整理片单书单，把想看的作品放进计划文件夹，逐个完成并导出 PNG。
-- **云同步**：把数据库快照写入 iCloud 云盘 / OneDrive 等同步目录，在另一台设备上恢复；登录在系统层完成，快照不包含登录 Cookie。
+- **云同步**：把数据库快照写入 iCloud 云盘 / OneDrive 等同步目录，在另一台设备上恢复；登录在系统层完成，快照不包含登录 Cookie；图书笔记通过 `notes/book_notes_<设备>.json` 单独合并同步。
 - **探索空间**：资源站点由远端配置下发（GitHub 失败回退 Gitee），可添加本地站点；支持一键拉取配置（按配置顺序排列、本地站点保持原位）、上下移动站点、检测连通性（Cloudflare / DiamWall 人机校验页按可达处理），点击站点复制链接；记录详情可按标题直接跳转各站点搜索，并标注站点连通状态。
 - **年度报告**：统计概览、TOP 5、首看/收官、海报墙、日历、偏好与短评摘录，支持暗色/亮色主题。
 - **敢删**：记录、豆列、计划全部软删除，回收站可恢复或彻底删除；彻底删除会留下删除标记，随 Excel 备份导入到其他设备时同步删除，且不会被豆瓣同步重新加回；备份同时覆盖回收站与换源忽略条目。
@@ -54,6 +55,14 @@
 <img src="./docs/images/guide-records-2.png" width="860" alt="补录记录">
 
 没有同步到的条目可以手动填写标题、评分、日期与封面，也可以粘贴豆瓣链接自动解析。
+
+### 图书笔记
+
+本地书库右上角「更多」可以「导入 Apple Books 笔记」（读取 macOS「图书」的 AEAnnotation / BKLibrary 数据库，只读）或「导入 Kindle 笔记」（读取 Kindle `documents/My Clippings.txt`）。导入后按书名自动绑定读书记录和本地书，未绑定的条目可以在「全部图书笔记」里手动绑定。
+
+「笔记」按钮会合并展示一本书的 Kindle 与 Apple Books 内容：跨来源完全相同的划线只显示一次，同来源的重复划线保留；支持搜索高亮、右键复制/搜索/编辑/删除，以及导出 Markdown。Apple Books 重新导入会保留本机编辑并生成冲突，不会静默覆盖。
+
+多设备同步时，笔记通过 `notes/book_notes_<设备标记>.json` 按设备写入并合并；同一标注内容不同会进入「笔记冲突」，可在「应用设置 → 云同步 → 笔记冲突」里按书名分组处理：保留本机、采用远端或两个都保留（本机旧版本保留为 `#conflict-` 副本）。
 
 ### 我的豆列
 
@@ -201,7 +210,8 @@ python3 tools/release_tag.py
 - `book_words`：豆列中尚未建立记录的书籍字数，与记录中的字数一起参与展示与统计；
 - `book_meta` / `movie_meta`：书籍页数与影片时长（含手动修正标记），固化在数据库里随快照同步；
 - `purged_records`：回收站彻底删除的墓碑表，随云快照与 Excel 备份跨设备传播；
-- `local_books` / `kindle_transfers` / `kindle_clippings`：本地书库、Kindle 传输记录与标注笔记（仅本机存储，不上传云快照，云恢复时自动保留）。
+- `local_books` / `kindle_transfers` / `kindle_clippings`：本地书库、Kindle 传输记录与 Kindle 标注笔记（仅本机存储，不上传云快照，云恢复时自动保留）；
+- `book_annotations` / `book_annotation_conflicts`：Apple Books / 统一图书笔记与笔记版本冲突（同样仅本机存储，已解决冲突保留 30 天）；笔记内容另通过 `notes/book_notes_<设备标记>.json` 合并同步。
 
 完整表结构、索引、云同步隔离规则与单元测试清单见 [`docs/data-sync-and-tests.html`](docs/data-sync-and-tests.html)（云同步协议另见 [`docs/云同步与备份协议.md`](docs/云同步与备份协议.md)）。
 
@@ -242,6 +252,15 @@ PNG 默认由应用内置的 QtWebEngine + QtPdf 直接渲染，无需安装浏�
 **书籍字数统计用不了？**
 未检测到 Calibre 时仍可直接统计 EPUB / TXT / DOCX；更多格式需要 `ebook-convert`，可在应用内自动下载并安装 Calibre。
 
+**Apple Books 笔记导入失败 / 路径为空？**
+macOS 会保护「图书」的数据目录。请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中给「书影记录」（源码运行时是终端）授权后重启应用；也可以先把 `AEAnnotation*.sqlite` 与 `BKLibrary*.sqlite` 复制到其他目录，再在导入弹窗里手动选择。
+
+**Kindle 笔记怎么导入？**
+用 USB 连接 Kindle 后，在「本地书库 → 更多 → 导入 Kindle 笔记」读取 `documents/My Clippings.txt`；重复导入按 fingerprint 幂等去重，编辑过的笔记会保留本机版本。
+
+**笔记冲突在哪里处理？**
+自动同步/恢复或 Apple Books 重新导入后如果出现冲突，会自动弹窗；也可以随时在「应用设置 → 云同步 → 笔记冲突」处理。冲突按书名分组，支持逐条或全部选择本机/远端/两个都保留。
+
 **macOS 提示应用已损坏 / 无法验证开发者？**
 应用为 ad-hoc 签名且未公证，右键应用选择「打开」即可；仍被拦截时可在「系统设置 → 隐私与安全性」中允许。
 
@@ -250,6 +269,7 @@ PNG 默认由应用内置的 QtWebEngine + QtPdf 直接渲染，无需安装浏�
 ```bash
 python -m compileall app main.py packaging tools tests
 .venv/bin/python -m unittest discover -s tests -v
+# 可选静态检查（ruff 未列入 requirements，需要时先 pip install ruff）
 .venv/bin/ruff check app main.py --select F
 ```
 
@@ -291,6 +311,10 @@ GUIDE_PREVIEW_DIR=~/Desktop/preview .venv/bin/python tools/make_guide_images.py
 │   ├── reports.py              # HTML / PNG 报告生成
 │   ├── poster_wall.py          # 整体海报墙生成
 │   ├── plan_export.py          # 单个计划导出 PNG
+│   ├── apple_books.py          # Apple Books AEAnnotation / BKLibrary 只读解析
+│   ├── book_notes.py           # Kindle 与 Apple Books 笔记合并/去重
+│   ├── note_sync.py            # notes/*.json 按设备导出、合并与冲突记录
+│   ├── kindle/                 # 本地书库、Kindle 设备识别/导入/优化/缩略图
 │   └── ui/
 │       ├── main_window.py      # FluentWindow 主窗口
 │       ├── records_page.py     # 观影/读书记录页
@@ -301,7 +325,15 @@ GUIDE_PREVIEW_DIR=~/Desktop/preview .venv/bin/python tools/make_guide_images.py
 │       ├── doulist_page.py     # 豆列页
 │       ├── plan_page.py        # 观影/读书计划
 │       ├── recycle_page.py     # 回收站（恢复 / 彻底删除）
-│       ├── data_page.py        # 应用设置（外观 / Excel / 字数 / 登录 / 本地状态 / 关于）
+│       ├── data_page.py        # 应用设置（外观 / Excel / 字数 / 登录 / 云同步 / 笔记冲突 / 关于）
+│       ├── kindle_page.py      # 本地书库、Kindle 导入/传输/笔记入口
+│       ├── book_notes_dialog.py        # 单本书笔记
+│       ├── all_book_notes_dialog.py    # 全部图书笔记 / 未绑定笔记绑定
+│       ├── annotation_conflicts_dialog.py # 笔记冲突处理
+│       ├── apple_books_import_dialog.py   # Apple Books 数据库路径选择
+│       ├── note_card.py        # 笔记卡片与搜索高亮
+│       ├── note_edit_dialog.py # 笔记编辑
+│       ├── frameless.py        # 无边框弹窗标题栏与缩放
 │       ├── segmented.py        # 两段式切换控件（已读/未读、影视/书籍）
 │       └── styles.py           # 主题相关的控件样式（卡片、按钮、输入框等）
 ├── .github/workflows/
@@ -311,7 +343,7 @@ GUIDE_PREVIEW_DIR=~/Desktop/preview .venv/bin/python tools/make_guide_images.py
 │   ├── 云同步与备份协议.md     # 云同步与 iOS 侧车协议
 │   └── images/                 # README 功能展示图片
 ├── tests/
-│   ├── test_kindle.py                  # 本地书库 / Kindle / 云同步隔离单元测试
+│   ├── test_kindle.py                  # 本地书库 / Kindle / 图书笔记 / 云同步隔离单元测试
 │   └── test_reports_and_poster_wall.py # 报告生成与海报墙单元测试
 ├── tools/
 │   ├── make_guide_images.py    # 生成功能展示图片
@@ -331,6 +363,16 @@ GUIDE_PREVIEW_DIR=~/Desktop/preview .venv/bin/python tools/make_guide_images.py
 ```
 
 ## 📝 更新日志
+
+### 未发布
+
+**图书笔记** —— 本地书库新增 Apple Books 与 Kindle 笔记：可导入 macOS「图书」的 AEAnnotation / BKLibrary（只读）或 Kindle `My Clippings.txt`，按书名自动绑定读书记录和本地书；支持合并去重、搜索高亮、编辑/删除、手动绑定与 Markdown 导出。
+
+其他改进：
+
+- 云同步新增 `notes/book_notes_<设备>.json` 按设备合并笔记：同一标注内容不同会生成冲突，可在「应用设置 → 云同步 → 笔记冲突」按书名分组处理（保留本机 / 采用远端 / 两个都保留）；快照侧车只记录可读笔记数量，笔记表本身仍不进入数据库快照。
+- Kindle 缩略图对「有 EXTH 113 记录但 ASIN 为空」的文件补稳定 ASIN；纯文本/PDF 不受影响。
+- Debug 环境启动时跳过探索空间自动连通性检测，仍可在「探索空间」手动检测。
 
 ### v0.1.1
 

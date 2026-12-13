@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QHeaderView,
     QTableWidget, QTableWidgetItem, QVBoxLayout,
@@ -14,12 +14,16 @@ from qfluentwidgets import (
 
 from app.db import Database
 from app.kindle.clippings import kind_label
+from app.ui.frameless import (
+    DragHeader, close_button as make_close_button, header_style, make_frameless,
+)
 from app.ui.styles import apply_dialog_theme, search_edit_style
 
 
 class KindleClippingsDialog(QDialog):
     def __init__(self, db: Database, parent=None, title_filter: str = ''):
         super().__init__(parent)
+        make_frameless(self)
         self.db = db
         self.setWindowTitle(f'Kindle 笔记 · {title_filter}' if title_filter else 'Kindle 笔记')
         self.resize(860, 560)
@@ -32,7 +36,17 @@ class KindleClippingsDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
-        layout.addWidget(StrongBodyLabel('Kindle 笔记', self))
+        self.header = DragHeader(self, self)
+        self.header.setStyleSheet(header_style())
+        header = QHBoxLayout(self.header)
+        header.setContentsMargins(0, 0, 0, 8)
+        header.setSpacing(8)
+        title_label = StrongBodyLabel('Kindle 笔记', self.header)
+        title_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        header.addWidget(title_label)
+        header.addStretch(1)
+        header.addWidget(make_close_button(self.header, self))
+        layout.addWidget(self.header)
         self.summary_label = CaptionLabel('', self)
         self.summary_label.setTextColor('#5f6b7a', '#8d95a5')
         layout.addWidget(self.summary_label)
