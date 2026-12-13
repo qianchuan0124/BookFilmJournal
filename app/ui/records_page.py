@@ -8,12 +8,12 @@ from PySide6.QtWidgets import (
 )
 
 from qfluentwidgets import (
-    BodyLabel, CaptionLabel, FluentIcon, InfoBar, InfoBarPosition, LineEdit,
-    CalendarPicker, MessageBox, PushButton, StrongBodyLabel,
+    BodyLabel, CalendarPicker, CaptionLabel, ComboBox, FluentIcon, InfoBar,
+    InfoBarPosition, LineEdit, MessageBox, PushButton, StrongBodyLabel,
     TitleLabel, TransparentToolButton, isDarkTheme,
 )
 
-from app.book_notes import count_book_notes
+from app.book_notes import count_book_notes, count_notes_by_title
 from app.config import MEDIA_LABELS, MEDIA_NOUNS
 from app.db import Database
 from app.media_meta import load_book_meta, parse_pages
@@ -57,6 +57,7 @@ class RecordsPage(QWidget):
         self.media_type = media_type
         self.setObjectName(f'records{media_type.title()}')
         self.search_text = ''
+        self._note_filter = 'all'
         self._saved_scroll = 0
         self._saved_height = 0
         self._had_search = False
@@ -127,6 +128,17 @@ class RecordsPage(QWidget):
         self.date_jump.setToolTip('选择日期后滚动到对应的时间分组')
         self.date_jump.dateChanged.connect(self._jump_to_date)
         search_row.addWidget(self.date_jump)
+        self.note_filter_combo = None
+        if media_type == 'book':
+            self.note_filter_combo = ComboBox(self)
+            self.note_filter_combo.setFixedWidth(148)
+            self.note_filter_combo.setFixedHeight(36)
+            self.note_filter_combo.setToolTip('按是否有读书笔记筛选')
+            self.note_filter_combo.addItem('全部记录', userData='all')
+            self.note_filter_combo.addItem('有笔记', userData='has_notes')
+            self.note_filter_combo.addItem('无笔记', userData='no_notes')
+            self.note_filter_combo.currentIndexChanged.connect(self._on_note_filter_changed)
+            search_row.addWidget(self.note_filter_combo)
         search_row.addStretch(1)
         hint = CaptionLabel('点击卡片查看详情与感想；详情内可编辑日期、评分和短评，同步不会覆盖本地修改', self)
         hint.setTextColor('#4b5563', '#5d6474')
@@ -175,6 +187,12 @@ class RecordsPage(QWidget):
         else:
             self._search_timer.start()
 
+    def _on_note_filter_changed(self) -> None:
+        if self.note_filter_combo is None:
+            return
+        self._note_filter = str(self.note_filter_combo.currentData() or 'all')
+        self._apply_search(reset_scroll=True)
+
     def _set_status(self, status: str) -> None:
         if status == self.status and self.current_view is not None:
             return
@@ -193,6 +211,40 @@ class RecordsPage(QWidget):
             if widget:
                 widget.hide()
                 widget.deleteLater()
+
+    def _ensure_note_counts(self, rows) -> None:
+        if self.media_type != 'book' or not rows:
+            return
+        missing = [
+            str(row['title'] or '') for row in rows
+            if row['title'] and str(row['title']) not in self._note_count_cache
+        ]
+        if not missing:
+            return
+        try:
+            counts = count_notes_by_title(self.db, missing)
+        except Exception:
+            counts = {}
+        for title in missing:
+            self._note_count_cache[title] = int(counts.get(title, 0))
+
+    def _update_note_filter_counts(self, rows=None) -> None:
+        if self.note_filter_combo is None:
+            return
+        if rows is None:
+            rows = self.db.list_records(self.media_type, status=self.status)
+        self._ensure_note_counts(rows)
+        total = len(rows)
+        with_notes = sum(
+            1 for row in rows
+            if self._note_count_cache.get(str(row['title'] or ''), 0) > 0
+        )
+        without_notes = total - with_notes
+        self.note_filter_combo.blockSignals(True)
+        self.note_filter_combo.setItemText(0, f'全部记录 ({total})')
+        self.note_filter_combo.setItemText(1, f'有笔记 ({with_notes})')
+        self.note_filter_combo.setItemText(2, f'无笔记 ({without_notes})')
+        self.note_filter_combo.blockSignals(False)
 
     def _card_note_count(self, row, force: bool = False) -> int:
         if self.media_type != 'book':
@@ -250,8 +302,11 @@ class RecordsPage(QWidget):
         pending = []
         total_rows = 0
         # 改为按月聚合展示，双栏横向卡片铺满整行，告别单日单卡右侧大面积留白。
+        all_rows = list(self.db.list_records(self.media_type, status=status))
+        if self.media_type == 'book':
+            self._ensure_note_counts(all_rows)
         by_month: dict[str, list] = {}
-        for row in self.db.list_records(self.media_type, status=status):
+        for row in all_rows:
             total_rows += 1
             by_month.setdefault(_month_key(row['effective_date'] or row['marked_date']), []).append(row)
         for month_str, rows in by_month.items():
@@ -576,6 +631,7 @@ class RecordsPage(QWidget):
                     note_count=self._card_note_count(row, force=True),
                 )
                 cards[index] = (card, row)
+                self._update_note_filter_counts()
                 self._apply_search()
                 return
         self.refresh()
@@ -587,30 +643,38 @@ class RecordsPage(QWidget):
 
     def _apply_search(self, reset_scroll: bool = False) -> None:
         keyword = self.search_text
+        note_filter = self._note_filter if self.media_type == 'book' else 'all'
+        filtering = bool(keyword) or note_filter != 'all'
         was_search = self._had_search
-        clearing = not keyword and was_search
-        if keyword or clearing:
-            # 搜索/清空搜索需要完整卡片集合，先把分批加载补齐。
+        clearing = not filtering and was_search
+        if filtering or clearing:
+            # 搜索/筛选或清空条件需要完整卡片集合，先把分批加载补齐。
             self._restore_scroll = 0
             self._flush_pending()
-        if keyword and not was_search:
+        if filtering and not was_search:
             self._saved_scroll = self.scroll.verticalScrollBar().value()
             self._saved_height = self.container.height()
         total = 0
         view = self.current_view
-        if not keyword and view is not None:
+        if not filtering and view is not None:
             # 未创建的日期分组不在 self._groups 中，总数直接取视图的完整记录数。
             total = int(view.get('totalRows') or 0)
         cols = self._grid_cols()
         if view is not None:
             view['cols'] = cols
         for header, count_label, group_widget, cards, _ in self._groups:
-            if keyword:
+            if filtering:
                 visible = 0
                 for card, row in cards:
-                    matched = keyword in f"{row['title']} {row['comment']}".lower()
+                    matched = (
+                        not keyword
+                        or keyword in f"{row['title']} {row['comment']}".lower()
+                    )
+                    if matched and note_filter != 'all':
+                        has_notes = self._card_note_count(row) > 0
+                        matched = has_notes if note_filter == 'has_notes' else not has_notes
                     self._set_visible(card, matched)
-                    if matched:
+                    if matched and keyword:
                         card.set_highlight(keyword)
                     elif card.highlight:
                         card.set_highlight('')
@@ -623,7 +687,7 @@ class RecordsPage(QWidget):
                     if card.highlight:
                         card.set_highlight('')
             summary = f'{visible} {MEDIA_NOUNS[self.media_type]}'
-            pages_text = '' if keyword else str(group_widget.property('pagesText') or '')
+            pages_text = '' if filtering else str(group_widget.property('pagesText') or '')
             if pages_text:
                 summary += f' · {pages_text}'
             count_label.setText(summary)
@@ -633,24 +697,26 @@ class RecordsPage(QWidget):
             self._set_visible(group_widget, show)
             if show:
                 rows = self._reflow_group_grid(
-                    group_widget, cards, cols, only_visible=bool(keyword),
+                    group_widget, cards, cols, only_visible=filtering,
                 )
                 self._set_group_rows_height(group_widget, rows)
             else:
                 self._set_group_rows_height(group_widget, 0)
-            if keyword:
+            if filtering:
                 total += visible
         if not clearing:
             self._reflow()
-        self._had_search = bool(keyword)
+        self._had_search = filtering
         if self.empty_label is not None:
             if total == 0:
                 self.empty_label.setText(
-                    '没有匹配的记录。' if keyword
+                    '没有匹配的记录。' if filtering
                     else '还没有记录，点击右上角「同步豆瓣」开始。'
                 )
             self._set_visible(self.empty_label, total == 0)
         self.count_label.setText(f'共 {total} 条')
+        if self.media_type == 'book':
+            self._update_note_filter_counts()
         if reset_scroll:
             self._set_scroll(0)
         elif clearing:

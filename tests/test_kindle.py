@@ -15,7 +15,7 @@ from app.cloud_sync import (
     create_snapshot, load_manifest, restore_snapshot, state_id,
 )
 from app.apple_books import import_annotations, read_annotations
-from app.book_notes import load_book_notes
+from app.book_notes import count_book_notes, count_notes_by_title, load_book_notes
 from app.db import Database
 from app.kindle.calibre_meta import find_local_matches, read_calibre_books
 from app.kindle.clippings import parse_clippings
@@ -764,6 +764,96 @@ class KindleBackendTests(unittest.TestCase):
         missing = self.root / 'none.ios.json'
         missing.write_text('{"records": []}', encoding='utf-8')
         self.assertIsNone(_sidecar_notes_count(missing))
+
+    def test_local_book_groups_crud_reorder_and_clear(self) -> None:
+        self.assertIn('local_book_groups', LOCAL_ONLY_TABLES)
+        g1 = self.db.create_local_book_group('科幻')
+        g2 = self.db.create_local_book_group('历史')
+        self.assertEqual([g['name'] for g in self.db.list_local_book_groups()], ['科幻', '历史'])
+
+        self.db.rename_local_book_group(g1, '经典科幻')
+        self.assertTrue(self.db.swap_local_book_group_order(g2, -1))
+        self.assertEqual([g['name'] for g in self.db.list_local_book_groups()], ['历史', '经典科幻'])
+
+        b1 = self.db.add_local_book({'title': 'Book 1', 'format': 'epub', 'path': '/tmp/b1.epub'})
+        b2 = self.db.add_local_book({'title': 'Book 2', 'format': 'epub', 'path': '/tmp/b2.epub'})
+        b3 = self.db.add_local_book({'title': 'Book 3', 'format': 'epub', 'path': '/tmp/b3.epub'})
+
+        self.db.move_local_books_to_group([b1, b2], g1)
+        self.assertEqual(
+            {int(b['id']) for b in self.db.list_local_books(group_id=g1)}, {b1, b2},
+        )
+        self.assertEqual(
+            {int(b['id']) for b in self.db.list_local_books(group_id=0)}, {b3},
+        )
+
+        # 自定义排序
+        self.db.reorder_local_books([b2, b1, b3])
+        self.assertEqual(
+            [int(b['id']) for b in self.db.list_local_books()], [b2, b1, b3],
+        )
+
+        # 删除分组后书籍回到未分组 (group_id=0)
+        self.db.delete_local_book_group(g1)
+        self.assertEqual(
+            {int(b['id']) for b in self.db.list_local_books(group_id=0)}, {b1, b2, b3},
+        )
+
+        # 一键清空走软删除，可在回收站恢复
+        removed = self.db.clear_local_books()
+        self.assertEqual(removed, 3)
+        self.assertEqual(len(self.db.list_local_books()), 0)
+        self.assertEqual(len(self.db.list_deleted_local_books()), 3)
+
+    def test_folder_import_and_scan_auto_create_group(self) -> None:
+        folder = self.root / '我的书架'
+        folder.mkdir()
+        (folder / 'alpha.txt').write_text('hello alpha', encoding='utf-8')
+        (folder / 'beta.txt').write_text('hello beta', encoding='utf-8')
+
+        summary = self.library.import_paths([folder])
+        gid = summary.get('group_id', 0)
+        self.assertGreater(gid, 0)
+        groups = {int(g['id']): g['name'] for g in self.db.list_local_book_groups()}
+        self.assertEqual(groups[gid], '我的书架')
+        in_group = self.db.list_local_books(group_id=gid)
+        self.assertEqual(len(in_group), 2)
+
+        scan_dir = self.root / '扫描目录'
+        scan_dir.mkdir()
+        (scan_dir / 'gamma.txt').write_text('hello gamma', encoding='utf-8')
+        scan_summary = self.library.scan_directory(scan_dir)
+        scan_gid = scan_summary.get('group_id', 0)
+        self.assertGreater(scan_gid, 0)
+        groups = {int(g['id']): g['name'] for g in self.db.list_local_book_groups()}
+        self.assertEqual(groups[scan_gid], '扫描目录')
+        self.assertEqual(len(self.db.list_local_books(group_id=scan_gid)), 1)
+
+        # 空文件夹不应创建空分组
+        empty_dir = self.root / '空文件夹'
+        empty_dir.mkdir()
+        empty_summary = self.library.import_paths([empty_dir])
+        self.assertEqual(empty_summary.get('group_id', 0), 0)
+        self.assertNotIn('空文件夹', {g['name'] for g in self.db.list_local_book_groups()})
+
+        # 重复导入已存在文件不应将原书从原分组挪走
+        dup_dir = self.root / '重复目录'
+        dup_dir.mkdir()
+        (dup_dir / 'alpha.txt').write_text('hello alpha', encoding='utf-8')
+        dup_summary = self.library.import_paths([dup_dir])
+        dup_gid = dup_summary.get('group_id', 0)
+        self.assertEqual(len(self.db.list_local_books(group_id=dup_gid)), 0)
+        self.assertEqual(len(self.db.list_local_books(group_id=gid)), 2)
+
+    def test_count_notes_by_title_matches_single_lookup(self) -> None:
+        self._book_with_notes()
+        self.db.import_kindle_clippings([
+            {'fingerprint': 'fp-seq', 'title': '三体Ⅱ·黑暗森林', 'kind': 'highlight', 'content': 'sequel note'},
+        ])
+        titles = ['Book Notes', '三体', '三体Ⅱ·黑暗森林', 'No Notes']
+        bulk = count_notes_by_title(self.db, titles)
+        for title in titles:
+            self.assertEqual(bulk[title], count_book_notes(self.db, title=title), title)
 
 
 if __name__ == '__main__':

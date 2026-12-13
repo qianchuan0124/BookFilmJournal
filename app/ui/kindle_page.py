@@ -4,9 +4,9 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QThread, QTimer, QUrl
+from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
-    QBrush, QColor, QDesktopServices, QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPixmap,
+    QBrush, QColor, QDesktopServices, QDrag, QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
@@ -15,8 +15,9 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import (
     Action, BodyLabel, CaptionLabel, CardWidget, ComboBox, DropDownPushButton,
-    FluentIcon, InfoBar, InfoBarPosition, LineEdit, MessageBox, ProgressBar,
-    PushButton, RoundMenu, SmoothScrollArea, StrongBodyLabel, TitleLabel,
+    DropDownToolButton, FluentIcon, InfoBar, InfoBarPosition, LineEdit,
+    MessageBox, MessageBoxBase, ProgressBar, PushButton, RoundMenu,
+    SmoothScrollArea, StrongBodyLabel, SubtitleLabel, TitleLabel,
     TransparentToolButton, isDarkTheme,
 )
 
@@ -230,6 +231,290 @@ def _status_color(status: str) -> QColor:
     return QColor(mapping.get(status, '#8d95a5' if dark else '#5f6b7a'))
 
 
+class _GroupNameDialog(MessageBoxBase):
+    """新建或重命名本地书库分组的轻量输入弹窗。"""
+
+    def __init__(self, title: str, initial: str = '', parent=None):
+        super().__init__(parent)
+        self.widget.setMinimumWidth(420)
+        self.yesButton.setText('确定')
+        self.cancelButton.setText('取消')
+        self.viewLayout.addWidget(SubtitleLabel(title, self))
+        self.name_edit = LineEdit(self)
+        self.name_edit.setPlaceholderText('输入分组名称')
+        self.name_edit.setText(initial)
+        self.name_edit.selectAll()
+        search_edit_style(self.name_edit)
+        self.viewLayout.addWidget(self.name_edit)
+
+    def group_name(self) -> str:
+        return self.name_edit.text().strip()
+
+    def validate(self) -> bool:
+        if not self.group_name():
+            self.name_edit.setFocus()
+            return False
+        return True
+
+
+class _ReorderableBookTable(QTableWidget):
+    """仿苹果风格行拖拽排序表格：悬浮圆角预览卡片 + 源行柔化 + 金色圆点插入线 + 边缘自动滚动。"""
+
+    row_reordered = Signal(int, int)
+    _MIME_TYPE = 'application/x-bookfilmjournal-row'
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._reorder_enabled = False
+        self._drag_row = -1
+        self._drop_insert_at = -1
+        self.setDragDropOverwriteMode(False)
+        self.setDropIndicatorShown(False)
+        self.setDefaultDropAction(Qt.MoveAction)
+
+    def set_reorder_enabled(self, enabled: bool) -> None:
+        self._reorder_enabled = bool(enabled)
+        self.setDragEnabled(self._reorder_enabled)
+        self.setAcceptDrops(self._reorder_enabled)
+        self.viewport().setAcceptDrops(self._reorder_enabled)
+        self.setDragDropMode(
+            QAbstractItemView.DragDrop if self._reorder_enabled else QAbstractItemView.NoDragDrop
+        )
+        if not self._reorder_enabled and (self._drag_row >= 0 or self._drop_insert_at >= 0):
+            self._drag_row = -1
+            self._drop_insert_at = -1
+            self.viewport().update()
+
+    def _calc_insert_at(self, pos: QPoint) -> int:
+        if self.rowCount() <= 0:
+            return 0
+        target_index = self.indexAt(pos)
+        if not target_index.isValid():
+            return 0 if pos.y() < 0 else self.rowCount()
+        row = target_index.row()
+        rect = self.visualRect(target_index)
+        return row if pos.y() < rect.center().y() else row + 1
+
+    def _build_drag_pixmap(self, row: int) -> QPixmap:
+        title_item = self.item(row, 0)
+        fmt_item = self.item(row, 1)
+        title = title_item.text().strip() if title_item else ''
+        fmt = fmt_item.text().strip() if fmt_item else ''
+
+        dark = isDarkTheme()
+        card_w = max(240, min(self.viewport().width() - 24, 420))
+        card_h = 44
+        pad = 10  # 阴影留白
+        w, h = card_w + pad * 2, card_h + pad * 2
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+
+        pix = QPixmap(int(w * dpr), int(h * dpr))
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(Qt.transparent)
+
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        # 柔和悬浮阴影
+        for step, alpha in ((6, 18), (4, 24), (2, 32)):
+            s_rect = QRectF(pad - step * 0.35, pad + step * 0.5, card_w + step * 0.7, card_h)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(0, 0, 0, alpha if dark else alpha // 2 + 6))
+            painter.drawRoundedRect(s_rect, 10, 10)
+
+        # 圆角卡片底面 + 主题金色描边
+        card_rect = QRectF(pad, pad, card_w, card_h)
+        bg = QColor(44, 46, 52, 242) if dark else QColor(253, 252, 249, 246)
+        border = QColor('#e5b45f') if dark else QColor('#c98a22')
+        painter.setBrush(bg)
+        painter.setPen(QPen(border, 1.25))
+        painter.drawRoundedRect(card_rect, 10, 10)
+
+        # 左侧三横线拖拽手柄
+        handle_color = QColor(180, 186, 198, 190) if dark else QColor(120, 113, 108, 180)
+        painter.setPen(QPen(handle_color, 1.6, Qt.SolidLine, Qt.RoundCap))
+        hx = pad + 14
+        cy = pad + card_h / 2
+        for dy in (-4.5, 0.0, 4.5):
+            painter.drawLine(QPointF(hx, cy + dy), QPointF(hx + 10, cy + dy))
+
+        # 右侧格式胶囊
+        fmt_w = 0
+        if fmt:
+            fmt_font = QFont(self.font())
+            fmt_font.setPixelSize(11)
+            fmt_font.setWeight(QFont.DemiBold)
+            painter.setFont(fmt_font)
+            fm_f = QFontMetrics(fmt_font)
+            fmt_w = fm_f.horizontalAdvance(fmt) + 14
+            pill_rect = QRectF(pad + card_w - fmt_w - 12, pad + 12, fmt_w, 20)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(229, 180, 95, 42) if dark else QColor(201, 138, 34, 28))
+            painter.drawRoundedRect(pill_rect, 6, 6)
+            painter.setPen(QColor('#f5d28e') if dark else QColor('#8a5a0d'))
+            painter.drawText(pill_rect, Qt.AlignCenter, fmt)
+
+        # 书名文本
+        title_font = QFont(self.font())
+        title_font.setPixelSize(13)
+        title_font.setWeight(QFont.DemiBold)
+        painter.setFont(title_font)
+        fm_t = QFontMetrics(title_font)
+        text_left = pad + 34
+        text_right = pad + card_w - (fmt_w + 22 if fmt_w else 14)
+        text_rect = QRectF(text_left, pad, max(40, text_right - text_left), card_h)
+        elided = fm_t.elidedText(title, Qt.ElideRight, int(text_rect.width()))
+        painter.setPen(QColor('#f8fafc') if dark else QColor('#1c1917'))
+        painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter, elided)
+
+        painter.end()
+        return pix
+
+    def mousePressEvent(self, event) -> None:
+        if self._reorder_enabled and event.button() == Qt.LeftButton:
+            pos = event.position().toPoint() if hasattr(event, 'position') else event.pos()
+            idx = self.indexAt(pos)
+            self._drag_row = idx.row() if idx.isValid() else -1
+        else:
+            self._drag_row = -1
+        super().mousePressEvent(event)
+
+    def startDrag(self, _supportedActions) -> None:
+        if not self._reorder_enabled:
+            return
+        if self._drag_row < 0:
+            self._drag_row = self.currentRow()
+        if not (0 <= self._drag_row < self.rowCount()):
+            return
+        src = self._drag_row
+        self._drop_insert_at = src
+        self.viewport().update()
+
+        mime = QMimeData()
+        mime.setData(self._MIME_TYPE, str(src).encode('utf-8'))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        pix = self._build_drag_pixmap(src)
+        drag.setPixmap(pix)
+        drag.setHotSpot(QPoint(44, 32))
+        try:
+            drag.exec(Qt.MoveAction)
+        finally:
+            self._drag_row = -1
+            self._drop_insert_at = -1
+            self.viewport().update()
+
+    def dragEnterEvent(self, event) -> None:
+        if (
+            self._reorder_enabled
+            and event.source() is self
+            and event.mimeData().hasFormat(self._MIME_TYPE)
+            and self._drag_row >= 0
+        ):
+            event.setDropAction(Qt.MoveAction)
+            event.accept()
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event) -> None:
+        if not (
+            self._reorder_enabled
+            and event.source() is self
+            and event.mimeData().hasFormat(self._MIME_TYPE)
+            and self._drag_row >= 0
+        ):
+            event.ignore()
+            return
+        pos = event.position().toPoint() if hasattr(event, 'position') else event.pos()
+        # 靠近表格上下边缘时平滑自动滚动
+        vp_h = self.viewport().height()
+        vbar = self.verticalScrollBar()
+        if pos.y() < 32 and vbar.value() > vbar.minimum():
+            vbar.setValue(max(vbar.minimum(), vbar.value() - 12))
+        elif pos.y() > vp_h - 32 and vbar.value() < vbar.maximum():
+            vbar.setValue(min(vbar.maximum(), vbar.value() + 12))
+
+        insert_at = self._calc_insert_at(pos)
+        if insert_at != self._drop_insert_at:
+            self._drop_insert_at = insert_at
+            self.viewport().update()
+        event.setDropAction(Qt.MoveAction)
+        event.accept()
+
+    def dragLeaveEvent(self, event) -> None:
+        if self._drop_insert_at != -1:
+            self._drop_insert_at = -1
+            self.viewport().update()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:
+        if not (
+            self._reorder_enabled
+            and event.source() is self
+            and event.mimeData().hasFormat(self._MIME_TYPE)
+            and self._drag_row >= 0
+        ):
+            event.ignore()
+            return
+        src = self._drag_row
+        insert_at = self._drop_insert_at
+        if insert_at < 0:
+            pos = event.position().toPoint() if hasattr(event, 'position') else event.pos()
+            insert_at = self._calc_insert_at(pos)
+        self._drag_row = -1
+        self._drop_insert_at = -1
+        self.viewport().update()
+
+        event.setDropAction(Qt.IgnoreAction)
+        event.accept()
+        if not (0 <= src < self.rowCount()):
+            return
+        insert_at = max(0, min(insert_at, self.rowCount()))
+        if src < insert_at:
+            insert_at -= 1
+        if insert_at != src:
+            self.row_reordered.emit(src, insert_at)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self._drag_row < 0 or self._drop_insert_at < 0 or self.rowCount() <= 0:
+            return
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.Antialiasing)
+        dark = isDarkTheme()
+        vp_w = self.viewport().width()
+
+        # 源行柔化遮罩，营造“已被拎起”的层次感
+        src_index = self.model().index(self._drag_row, 0)
+        if src_index.isValid():
+            src_y = self.visualRect(src_index).y()
+            src_h = self.rowHeight(self._drag_row)
+            veil = QColor(24, 24, 28, 130) if dark else QColor(243, 239, 230, 155)
+            painter.fillRect(QRectF(0, src_y, vp_w, src_h), veil)
+
+        # 仅当目标位置与源位置不同时绘制金色圆点插入线
+        effective_dst = self._drop_insert_at - (1 if self._drag_row < self._drop_insert_at else 0)
+        if effective_dst == self._drag_row:
+            painter.end()
+            return
+
+        if self._drop_insert_at >= self.rowCount():
+            last_idx = self.model().index(self.rowCount() - 1, 0)
+            y = float(self.visualRect(last_idx).bottom()) + 1.0
+        else:
+            idx = self.model().index(self._drop_insert_at, 0)
+            y = float(self.visualRect(idx).top())
+        y = max(2.0, min(y, float(self.viewport().height()) - 2.0))
+
+        accent = QColor('#e5b45f') if dark else QColor('#c98a22')
+        painter.setPen(QPen(accent, 2.5, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(QPointF(14, y), QPointF(vp_w - 10, y))
+        painter.setBrush(QColor('#1e1e1e') if dark else QColor('#fdfcf9'))
+        painter.setPen(QPen(accent, 2.2))
+        painter.drawEllipse(QPointF(12, y), 4.0, 4.0)
+        painter.end()
+
+
 class KindlePage(QWidget):
     def __init__(self, db: Database, parent=None):
         super().__init__(parent)
@@ -237,6 +522,11 @@ class KindlePage(QWidget):
         self.library = LocalLibrary(db)
         self.books: list = []
         self.groups: list[list] = []
+        self.book_groups: list = []
+        self._active_group_id: Optional[int] = None  # None=全部, 0=未分组, >0=自定义组
+        self._total_book_count = 0
+        self._select_mode = False
+        self._checked_keys: set[tuple[str, str]] = set()
         self.selected_id = 0
         self.selected_group = -1
         self.selected_format = ''
@@ -342,63 +632,78 @@ class KindlePage(QWidget):
         header.addWidget(self.more_import_button)
         layout.addLayout(header)
 
-        # ---- 2. 搜索、统计与批量操作栏 ----
+        # ---- 2. 搜索、分组筛选与多选入口（精简单行，无跳变） ----
         search_row = QHBoxLayout()
         search_row.setSpacing(8)
         self.search_edit = LineEdit(self)
         self.search_edit.setPlaceholderText('搜索书名、作者、出版社或标签')
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setMinimumWidth(260)
+        self.search_edit.setMinimumWidth(220)
         self.search_edit.setFixedHeight(36)
         search_edit_style(self.search_edit)
         self.search_edit.textChanged.connect(lambda _text: self._search_timer.start(220))
         search_row.addWidget(self.search_edit, 1)
 
-        self.count_label = CaptionLabel('共 0 本', self)
-        self.count_label.setTextColor('#5f6b7a', '#8d95a5')
-        self.count_label.setContentsMargins(6, 0, 4, 0)
-        search_row.addWidget(self.count_label)
+        self.group_combo = ComboBox(self)
+        self.group_combo.setMinimumWidth(160)
+        self.group_combo.setMaximumWidth(230)
+        self.group_combo.setFixedHeight(36)
+        self.group_combo.setToolTip('按分组筛选书籍')
+        self.group_combo.currentIndexChanged.connect(self._on_group_filter_changed)
+        search_row.addWidget(self.group_combo)
+
+        self.group_menu_button = DropDownToolButton(FluentIcon.FOLDER_ADD, self)
+        self.group_menu_button.setFixedSize(60, 36)
+        self.group_menu_button.setToolTip('管理分组（新建、重命名、排序、删除）')
+        self.group_menu = RoundMenu(parent=self.group_menu_button)
+        self.new_group_action = Action(FluentIcon.ADD, '新建分组…', self)
+        self.new_group_action.triggered.connect(self._create_group)
+        self.rename_group_action = Action(FluentIcon.EDIT, '重命名当前分组…', self)
+        self.rename_group_action.triggered.connect(self._rename_group)
+        self.group_up_action = Action(FluentIcon.UP, '当前分组上移', self)
+        self.group_up_action.triggered.connect(lambda: self._move_group_order(-1))
+        self.group_down_action = Action(FluentIcon.DOWN, '当前分组下移', self)
+        self.group_down_action.triggered.connect(lambda: self._move_group_order(1))
+        self.delete_group_action = Action(FluentIcon.DELETE, '删除当前分组', self)
+        self.delete_group_action.triggered.connect(self._delete_group)
+        self.group_menu.addAction(self.new_group_action)
+        self.group_menu.addAction(self.rename_group_action)
+        self.group_menu.addSeparator()
+        self.group_menu.addAction(self.group_up_action)
+        self.group_menu.addAction(self.group_down_action)
+        self.group_menu.addSeparator()
+        self.group_menu.addAction(self.delete_group_action)
+        self.group_menu_button.setMenu(self.group_menu)
+        search_row.addWidget(self.group_menu_button)
 
         search_row.addWidget(self._make_vdivider(self, 18))
 
-        self.batch_send_button = PushButton(FluentIcon.SEND, '批量发送', self)
-        self.batch_send_button.setToolTip('将选中的书籍发送到已连接的 Kindle')
-        self.batch_send_button.clicked.connect(self._batch_send)
-        search_row.addWidget(self.batch_send_button)
-
-        self.batch_menu_button = DropDownPushButton(FluentIcon.EDIT, '批量操作', self)
-        self.batch_menu_button.setToolTip('对选中的书籍执行批量优化、邮件发送、编辑、关联或移除')
-        self.batch_menu = RoundMenu(parent=self.batch_menu_button)
-        self.batch_optimize_action = Action(FluentIcon.SYNC, '批量优化排版', self)
-        self.batch_optimize_action.triggered.connect(self._batch_optimize)
-        self.batch_email_action = Action(FluentIcon.MAIL, '批量邮件发送', self)
-        self.batch_email_action.triggered.connect(self._batch_email)
-        self.batch_edit_action = Action(FluentIcon.EDIT, '批量编辑信息', self)
-        self.batch_edit_action.triggered.connect(self._batch_edit_metadata)
-        self.batch_link_action = Action(FluentIcon.LINK, '批量关联读书记录', self)
-        self.batch_link_action.triggered.connect(self._batch_link_records)
-        self.batch_delete_action = Action(FluentIcon.DELETE, '批量移除所选', self)
-        self.batch_delete_action.triggered.connect(self._batch_delete)
-        self.batch_menu.addAction(self.batch_optimize_action)
-        self.batch_menu.addAction(self.batch_email_action)
-        self.batch_menu.addSeparator()
-        self.batch_menu.addAction(self.batch_edit_action)
-        self.batch_menu.addAction(self.batch_link_action)
-        self.batch_menu.addSeparator()
-        self.batch_menu.addAction(self.batch_delete_action)
-        self.batch_menu_button.setMenu(self.batch_menu)
-        search_row.addWidget(self.batch_menu_button)
-
-        search_row.addWidget(self._make_vdivider(self, 18))
+        self.select_mode_button = PushButton(FluentIcon.CHECKBOX, '多选', self)
+        self.select_mode_button.setCheckable(True)
+        self.select_mode_button.setFixedHeight(36)
+        self.select_mode_button.setToolTip('进入/退出多选模式，点击行即可勾选')
+        self.select_mode_button.toggled.connect(self._set_select_mode)
+        search_row.addWidget(self.select_mode_button)
 
         self.refresh_books_button = self._make_icon_button(
             FluentIcon.SYNC, '刷新书库列表', self._refresh_books, self,
         )
+        self.refresh_books_button.setFixedSize(36, 36)
         search_row.addWidget(self.refresh_books_button)
-        self.cleanup_button = self._make_icon_button(
-            FluentIcon.BRUSH, '清理重复书籍（保留信息最完整的一份）', self._cleanup_duplicates, self,
-        )
-        search_row.addWidget(self.cleanup_button)
+
+        self.lib_more_button = DropDownToolButton(FluentIcon.MORE, self)
+        self.lib_more_button.setFixedSize(60, 36)
+        self.lib_more_button.setToolTip('更多书库操作（清理重复、一键清空）')
+        self.lib_more_menu = RoundMenu(parent=self.lib_more_button)
+        self.cleanup_action = Action(FluentIcon.BRUSH, '清理重复书籍', self)
+        self.cleanup_action.triggered.connect(self._cleanup_duplicates)
+        self.clear_all_action = Action(FluentIcon.DELETE, '一键清空全部书库…', self)
+        self.clear_all_action.triggered.connect(self._clear_all_books)
+        self.lib_more_menu.addAction(self.cleanup_action)
+        self.lib_more_menu.addSeparator()
+        self.lib_more_menu.addAction(self.clear_all_action)
+        self.lib_more_button.setMenu(self.lib_more_menu)
+        search_row.addWidget(self.lib_more_button)
         layout.addLayout(search_row)
 
         # ---- 3. 主工作区：左侧书目卡片 + 右侧详情卡片 ----
@@ -413,10 +718,88 @@ class KindlePage(QWidget):
         list_card_layout.setContentsMargins(1, 1, 1, 1)
         list_card_layout.setSpacing(0)
 
+        # 固定高度 44px 的上下文操作条：普通态 <-> 多选态原位切换，零高度/宽度跳变
+        self.list_toolbar_stack = QStackedWidget(self.list_card)
+        self.list_toolbar_stack.setFixedHeight(44)
+
+        self.normal_bar = QFrame(self.list_toolbar_stack)
+        self.normal_bar.setObjectName('kindleNormalBar')
+        normal_layout = QHBoxLayout(self.normal_bar)
+        normal_layout.setContentsMargins(14, 0, 10, 0)
+        normal_layout.setSpacing(6)
+        self.count_label = CaptionLabel('共 0 本', self.normal_bar)
+        self.count_label.setTextColor('#5f6b7a', '#8d95a5')
+        normal_layout.addWidget(self.count_label)
+        self.reorder_hint_label = CaptionLabel('· 拖拽行可排序', self.normal_bar)
+        self.reorder_hint_label.setTextColor('#64748b', '#7c8596')
+        normal_layout.addWidget(self.reorder_hint_label)
+        normal_layout.addStretch(1)
+        self.move_book_group_button = PushButton(FluentIcon.FOLDER_ADD, '移至分组', self.normal_bar)
+        self.move_book_group_button.setFixedHeight(28)
+        self.move_book_group_button.setToolTip('将当前选中书籍移动到指定分组')
+        self.move_book_group_button.clicked.connect(self._batch_move_to_group)
+        normal_layout.addWidget(self.move_book_group_button)
+        self.list_toolbar_stack.addWidget(self.normal_bar)
+
+        self.batch_bar = QFrame(self.list_toolbar_stack)
+        self.batch_bar.setObjectName('kindleBatchBar')
+        batch_layout = QHBoxLayout(self.batch_bar)
+        batch_layout.setContentsMargins(14, 0, 10, 0)
+        batch_layout.setSpacing(6)
+        self.batch_count_label = StrongBodyLabel('已选 0 本', self.batch_bar)
+        batch_layout.addWidget(self.batch_count_label)
+        self.select_all_button = PushButton('全选', self.batch_bar)
+        self.select_all_button.setFixedHeight(28)
+        self.select_all_button.clicked.connect(self._select_all_checked)
+        self.select_none_button = PushButton('反选', self.batch_bar)
+        self.select_none_button.setFixedHeight(28)
+        self.select_none_button.clicked.connect(self._invert_checked)
+        batch_layout.addWidget(self.select_all_button)
+        batch_layout.addWidget(self.select_none_button)
+        batch_layout.addStretch(1)
+        self.bar_move_button = PushButton(FluentIcon.FOLDER_ADD, '分组', self.batch_bar)
+        self.bar_move_button.setFixedHeight(28)
+        self.bar_move_button.clicked.connect(self._batch_move_to_group)
+        self.bar_send_button = PushButton(FluentIcon.SEND, '发送', self.batch_bar)
+        self.bar_send_button.setFixedHeight(28)
+        self.bar_send_button.clicked.connect(self._batch_send)
+        self.bar_delete_button = PushButton(FluentIcon.DELETE, '删除', self.batch_bar)
+        self.bar_delete_button.setFixedHeight(28)
+        self.bar_delete_button.clicked.connect(self._batch_delete)
+        self.bar_more_button = DropDownToolButton(FluentIcon.MORE, self.batch_bar)
+        self.bar_more_button.setFixedSize(60, 28)
+        self.bar_more_button.setToolTip('更多批量操作（优化排版、邮件发送、编辑信息、关联记录）')
+        self.batch_menu = RoundMenu(parent=self.bar_more_button)
+        self.batch_optimize_action = Action(FluentIcon.SYNC, '批量优化排版', self)
+        self.batch_optimize_action.triggered.connect(self._batch_optimize)
+        self.batch_email_action = Action(FluentIcon.MAIL, '批量邮件发送', self)
+        self.batch_email_action.triggered.connect(self._batch_email)
+        self.batch_edit_action = Action(FluentIcon.EDIT, '批量编辑信息', self)
+        self.batch_edit_action.triggered.connect(self._batch_edit_metadata)
+        self.batch_link_action = Action(FluentIcon.LINK, '批量关联读书记录', self)
+        self.batch_link_action.triggered.connect(self._batch_link_records)
+        self.batch_menu.addAction(self.batch_optimize_action)
+        self.batch_menu.addAction(self.batch_email_action)
+        self.batch_menu.addSeparator()
+        self.batch_menu.addAction(self.batch_edit_action)
+        self.batch_menu.addAction(self.batch_link_action)
+        self.bar_more_button.setMenu(self.batch_menu)
+        self.bar_done_button = PushButton('完成', self.batch_bar)
+        self.bar_done_button.setFixedHeight(28)
+        self.bar_done_button.clicked.connect(lambda: self.select_mode_button.setChecked(False))
+        for btn in (
+            self.bar_move_button, self.bar_send_button,
+            self.bar_delete_button, self.bar_more_button, self.bar_done_button,
+        ):
+            batch_layout.addWidget(btn)
+        self.list_toolbar_stack.addWidget(self.batch_bar)
+        self.list_toolbar_stack.setCurrentIndex(0)
+        list_card_layout.addWidget(self.list_toolbar_stack)
+
         self.list_stack = QStackedWidget(self.list_card)
         list_card_layout.addWidget(self.list_stack)
 
-        self.table = QTableWidget(self.list_stack)
+        self.table = _ReorderableBookTable(self.list_stack)
         self.table.setHorizontalHeader(_AlignedHeaderView(self.table))
         self.table.setColumnCount(4)
         self.table.setHorizontalHeaderLabels(['书名', '格式', '大小', '状态'])
@@ -433,11 +816,11 @@ class KindlePage(QWidget):
         self.table.verticalHeader().setDefaultSectionSize(HighlightDelegate.ROW_HEIGHT)
         self.table.setShowGrid(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.cellClicked.connect(self._on_table_cell_clicked)
+        self.table.row_reordered.connect(self._on_row_reordered)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table.setDragDropMode(QAbstractItemView.NoDragDrop)
-        self.table.setAcceptDrops(False)
-        self.table.viewport().setAcceptDrops(False)
+        self.table.set_reorder_enabled(False)
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         header_view = self.table.horizontalHeader()
         header_view.setStretchLastSection(False)
@@ -826,37 +1209,288 @@ class KindlePage(QWidget):
         return None
 
     def _selected_groups(self) -> list[list]:
-        selection = self.table.selectionModel()
-        if selection is None:
-            return []
-        indexes = sorted({index.row() for index in selection.selectedRows()})
-        return [self.groups[index] for index in indexes if 0 <= index < len(self.groups)]
+        if self._select_mode:
+            return [
+                group for group in self.groups
+                if self._group_key(group) in self._checked_keys
+            ]
+        current = self._current_group()
+        return [current] if current is not None else []
+
+    def _set_select_mode(self, enabled: bool) -> None:
+        self._select_mode = bool(enabled)
+        if not self._select_mode:
+            self._checked_keys.clear()
+        self.list_toolbar_stack.setCurrentIndex(1 if self._select_mode else 0)
+        self._refresh_books()
+
+    def _on_table_cell_clicked(self, row: int, _col: int) -> None:
+        if not self._select_mode or not (0 <= row < len(self.groups)):
+            return
+        group = self.groups[row]
+        key = self._group_key(group)
+        if key in self._checked_keys:
+            self._checked_keys.discard(key)
+            checked = False
+        else:
+            self._checked_keys.add(key)
+            checked = True
+        item = self.table.item(row, 0)
+        if item is not None:
+            self.table.blockSignals(True)
+            item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+            self.table.blockSignals(False)
+        self._update_selection_actions()
+
+    def _select_all_checked(self) -> None:
+        self._checked_keys = {self._group_key(g) for g in self.groups}
+        self._sync_table_check_states()
+        self._update_selection_actions()
+
+    def _invert_checked(self) -> None:
+        all_keys = {self._group_key(g) for g in self.groups}
+        self._checked_keys = all_keys - self._checked_keys
+        self._sync_table_check_states()
+        self._update_selection_actions()
+
+    def _sync_table_check_states(self) -> None:
+        self.table.blockSignals(True)
+        for index, group in enumerate(self.groups):
+            item = self.table.item(index, 0)
+            if item is not None:
+                item.setCheckState(
+                    Qt.Checked if self._group_key(group) in self._checked_keys else Qt.Unchecked
+                )
+        self.table.blockSignals(False)
+
+    def _refresh_group_combo(self) -> None:
+        self.book_groups = self.db.list_local_book_groups()
+        all_rows = self.db.list_local_books('')
+        self._total_book_count = len(all_rows)
+        counts: dict[int, int] = {}
+        for row in all_rows:
+            gid = int(row['group_id'] or 0)
+            counts[gid] = counts.get(gid, 0) + 1
+        valid_ids = {int(g['id']) for g in self.book_groups}
+        if self._active_group_id is not None and self._active_group_id > 0:
+            if self._active_group_id not in valid_ids:
+                self._active_group_id = None
+        self.group_combo.blockSignals(True)
+        self.group_combo.clear()
+        self.group_combo.addItem(f'全部书籍 ({len(all_rows)})', userData=None)
+        self.group_combo.addItem(f'未分组 ({counts.get(0, 0)})', userData=0)
+        selected_idx = 0 if self._active_group_id is None else (1 if self._active_group_id == 0 else 0)
+        for pos, g in enumerate(self.book_groups, start=2):
+            gid = int(g['id'])
+            self.group_combo.addItem(f'{g["name"]} ({counts.get(gid, 0)})', userData=gid)
+            if self._active_group_id == gid:
+                selected_idx = pos
+        self.group_combo.setCurrentIndex(selected_idx)
+        self.group_combo.blockSignals(False)
+        is_custom = self._active_group_id is not None and self._active_group_id > 0
+        self.rename_group_action.setEnabled(not self._busy and is_custom)
+        self.delete_group_action.setEnabled(not self._busy and is_custom)
+        idx = next(
+            (i for i, g in enumerate(self.book_groups) if int(g['id']) == self._active_group_id),
+            -1,
+        )
+        self.group_up_action.setEnabled(not self._busy and is_custom and idx > 0)
+        self.group_down_action.setEnabled(
+            not self._busy and is_custom and 0 <= idx < len(self.book_groups) - 1
+        )
+
+    def _on_group_filter_changed(self) -> None:
+        self._active_group_id = self.group_combo.currentData()
+        self._checked_keys.clear()
+        self._refresh_books()
+
+    def _create_group(self) -> None:
+        dialog = _GroupNameDialog('新建分组', '', self.window())
+        if not dialog.exec():
+            return
+        try:
+            gid = self.db.create_local_book_group(dialog.group_name())
+        except ValueError as exc:
+            InfoBar.warning('无法创建', str(exc), parent=self, position=InfoBarPosition.TOP_RIGHT)
+            return
+        self._active_group_id = gid
+        self._refresh_books()
+        InfoBar.success('已创建分组', f'已创建「{dialog.group_name()}」。',
+                        parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
+
+    def _rename_group(self) -> None:
+        if not self._active_group_id or self._active_group_id <= 0:
+            return
+        current = next(
+            (g for g in self.book_groups if int(g['id']) == self._active_group_id), None,
+        )
+        if current is None:
+            return
+        dialog = _GroupNameDialog('重命名分组', str(current['name'] or ''), self.window())
+        if not dialog.exec():
+            return
+        try:
+            self.db.rename_local_book_group(int(current['id']), dialog.group_name())
+        except ValueError as exc:
+            InfoBar.warning('无法重命名', str(exc), parent=self, position=InfoBarPosition.TOP_RIGHT)
+            return
+        self._refresh_books()
+        InfoBar.success('已重命名', f'分组已改为「{dialog.group_name()}」。',
+                        parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
+
+    def _delete_group(self) -> None:
+        if not self._active_group_id or self._active_group_id <= 0:
+            return
+        current = next(
+            (g for g in self.book_groups if int(g['id']) == self._active_group_id), None,
+        )
+        if current is None:
+            return
+        box = MessageBox(
+            '删除分组',
+            f'确定删除分组「{current["name"]}」吗？\n组内书籍不会被删除，会自动移回「未分组」。',
+            self.window(),
+        )
+        box.yesButton.setText('删除分组')
+        box.cancelButton.setText('取消')
+        if not box.exec():
+            return
+        self.db.delete_local_book_group(int(current['id']))
+        self._active_group_id = None
+        self._refresh_books()
+        InfoBar.success('已删除分组', '组内书籍已移回「未分组」。',
+                        parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
+
+    def _move_group_order(self, direction: int) -> None:
+        if not self._active_group_id or self._active_group_id <= 0:
+            return
+        if self.db.swap_local_book_group_order(int(self._active_group_id), direction):
+            self._refresh_group_combo()
+
+    def _batch_move_to_group(self) -> None:
+        selected = self._selected_groups()
+        if not selected:
+            InfoBar.info('请先选择书籍', '先选中要移动的书籍再操作。',
+                         parent=self, position=InfoBarPosition.TOP_RIGHT)
+            return
+        menu = RoundMenu(parent=self)
+        ungroup = Action(FluentIcon.REMOVE, '未分组', self)
+        ungroup.triggered.connect(lambda _c=False: self._apply_move_to_group(selected, 0, '未分组'))
+        menu.addAction(ungroup)
+        groups = self.db.list_local_book_groups()
+        if groups:
+            menu.addSeparator()
+        for g in groups:
+            gid = int(g['id'])
+            name = str(g['name'] or '')
+            act = Action(FluentIcon.FOLDER, name, self)
+            act.triggered.connect(
+                lambda _c=False, target=gid, label=name: self._apply_move_to_group(selected, target, label)
+            )
+            menu.addAction(act)
+        menu.addSeparator()
+        create_act = Action(FluentIcon.ADD, '新建分组并移入…', self)
+        create_act.triggered.connect(lambda _c=False: self._create_group_and_move(selected))
+        menu.addAction(create_act)
+        anchor = self.bar_move_button if self._select_mode else self.move_book_group_button
+        menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+
+    def _create_group_and_move(self, selected: list[list]) -> None:
+        dialog = _GroupNameDialog('新建分组并移入', '', self.window())
+        if not dialog.exec():
+            return
+        try:
+            gid = self.db.create_local_book_group(dialog.group_name())
+        except ValueError as exc:
+            InfoBar.warning('无法创建', str(exc), parent=self, position=InfoBarPosition.TOP_RIGHT)
+            return
+        self._apply_move_to_group(selected, gid, dialog.group_name())
+
+    def _apply_move_to_group(self, selected: list[list], group_id: int, label: str) -> None:
+        book_ids = [int(row['id']) for group in selected for row in group]
+        self.db.move_local_books_to_group(book_ids, group_id)
+        self._refresh_books()
+        InfoBar.success('已移至分组', f'已将 {len(selected)} 本书移至「{label}」。',
+                        parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
+
+    def _on_row_reordered(self, src: int, dst: int) -> None:
+        if self._busy or self._select_mode or self.search_edit.text().strip():
+            return
+        if not (0 <= src < len(self.groups) and 0 <= dst < len(self.groups)) or src == dst:
+            return
+        key = self._group_key(self.groups[src])
+        moved = self.groups.pop(src)
+        self.groups.insert(dst, moved)
+        visible_ordered_ids = [int(item['id']) for group in self.groups for item in group]
+        if self._active_group_id is None:
+            self.db.reorder_local_books(visible_ordered_ids)
+        else:
+            # 在分组视图内拖拽时，只重排该分组书籍在全局列表中的槽位，绝不扰乱其他分组的顺序。
+            all_ids = [int(row['id']) for row in self.db.list_local_books('')]
+            visible_set = set(visible_ordered_ids)
+            it = iter(visible_ordered_ids)
+            merged_ids = [next(it) if bid in visible_set else bid for bid in all_ids]
+            self.db.reorder_local_books(merged_ids)
+        self._refresh_books(select_key=key)
+
+    def _clear_all_books(self) -> None:
+        all_rows = self.db.list_local_books('')
+        if not all_rows:
+            InfoBar.info('书库已为空', '没有可清空的书籍。',
+                         parent=self, position=InfoBarPosition.TOP_RIGHT)
+            return
+        box = MessageBox(
+            '一键清空本地书库',
+            f'将清空本地书库中的全部 {len(all_rows)} 条记录。\n'
+            '所有记录会移到回收站，可随时恢复；外部原文件不会被删除。确定继续吗？',
+            self.window(),
+        )
+        box.yesButton.setText('清空书库')
+        box.cancelButton.setText('取消')
+        if not box.exec():
+            return
+        count = self.db.clear_local_books()
+        self._checked_keys.clear()
+        self._refresh_books()
+        InfoBar.success(
+            '已清空书库', f'已将 {count} 条书籍记录移至回收站。',
+            parent=self, position=InfoBarPosition.TOP_RIGHT, duration=4000,
+        )
 
     def _update_selection_actions(self) -> None:
         selected = self._selected_groups()
         count = len(self.groups)
         has_sel = len(selected) >= 1
-        if len(selected) > 1:
-            self.count_label.setText(f'共 {count} 本 · 已选 {len(selected)} 本')
-        else:
-            self.count_label.setText(f'共 {count} 本')
-        self.batch_send_button.setEnabled(
-            not self._busy and self.device is not None and has_sel
-        )
-        self.batch_menu_button.setEnabled(not self._busy and has_sel)
+        self.count_label.setText(f'共 {count} 本')
+        self.batch_count_label.setText(f'已选 {len(selected)} 本')
         self.batch_optimize_action.setEnabled(not self._busy and has_sel)
         self.batch_email_action.setEnabled(not self._busy and has_sel)
         self.batch_edit_action.setEnabled(not self._busy and has_sel)
         self.batch_link_action.setEnabled(not self._busy and has_sel)
-        self.batch_delete_action.setEnabled(not self._busy and has_sel)
-        self.cleanup_button.setEnabled(not self._busy and bool(self.groups))
+        self.bar_move_button.setEnabled(not self._busy and has_sel)
+        self.bar_send_button.setEnabled(not self._busy and self.device is not None and has_sel)
+        self.bar_delete_button.setEnabled(not self._busy and has_sel)
+        self.bar_more_button.setEnabled(not self._busy and has_sel)
+        self.move_book_group_button.setEnabled(not self._busy and has_sel)
+        searching = bool(self.search_edit.text().strip())
+        can_reorder = not self._busy and not self._select_mode and not searching and len(self.groups) > 1
+        self.table.set_reorder_enabled(can_reorder)
+        if searching:
+            self.reorder_hint_label.setText('· 清空搜索后可拖拽排序')
+            self.reorder_hint_label.setVisible(bool(self.groups))
+        else:
+            self.reorder_hint_label.setText('· 拖拽行可排序')
+            self.reorder_hint_label.setVisible(len(self.groups) > 1)
+        self.cleanup_action.setEnabled(not self._busy and bool(self.groups))
+        self.clear_all_action.setEnabled(not self._busy and self._total_book_count > 0)
 
     def _refresh_books(self, *_args, select_key=None) -> None:
+        self._refresh_group_combo()
         search = self.search_edit.text().strip()
         self.title_delegate.search_text = search
         previous_group = self._current_group()
         previous_key = select_key or (self._group_key(previous_group) if previous_group else ('', ''))
-        rows = self.db.list_local_books(search)
+        rows = self.db.list_local_books(search, group_id=self._active_group_id)
         grouped: dict[tuple[str, str], list] = {}
         for row in rows:
             key = book_group_key(row['title'] or '', row['authors'] or '')
@@ -887,6 +1521,11 @@ class KindlePage(QWidget):
             authors_text = str(primary['authors'] or '').strip()
             title_item = QTableWidgetItem(title_text)
             title_item.setToolTip(f'{title_text} — {authors_text}' if authors_text else title_text)
+            if self._select_mode:
+                title_item.setFlags(title_item.flags() | Qt.ItemIsUserCheckable)
+                title_item.setCheckState(
+                    Qt.Checked if self._group_key(group) in self._checked_keys else Qt.Unchecked
+                )
             self.table.setItem(index, 0, title_item)
             formats = sorted(
                 {str(row['format'] or '').lower() for row in group if row['format']},
@@ -1116,6 +1755,25 @@ class KindlePage(QWidget):
         self.all_notes_action.setEnabled(not self._busy)
         self.open_library_action.setEnabled(not self._busy)
         self.refresh_books_button.setEnabled(not self._busy)
+        self.select_mode_button.setEnabled(not self._busy)
+        self.group_combo.setEnabled(not self._busy)
+        self.group_menu_button.setEnabled(not self._busy)
+        self.lib_more_button.setEnabled(not self._busy)
+        self.new_group_action.setEnabled(not self._busy)
+        is_custom_group = self._active_group_id is not None and self._active_group_id > 0
+        group_idx = next(
+            (i for i, g in enumerate(self.book_groups) if int(g['id']) == self._active_group_id),
+            -1,
+        )
+        self.rename_group_action.setEnabled(not self._busy and is_custom_group)
+        self.delete_group_action.setEnabled(not self._busy and is_custom_group)
+        self.group_up_action.setEnabled(not self._busy and is_custom_group and group_idx > 0)
+        self.group_down_action.setEnabled(
+            not self._busy and is_custom_group and 0 <= group_idx < len(self.book_groups) - 1
+        )
+        self.select_all_button.setEnabled(not self._busy and bool(self.groups))
+        self.select_none_button.setEnabled(not self._busy and bool(self.groups))
+        self.bar_done_button.setEnabled(not self._busy)
         self.optimize_button.setEnabled(not self._busy and optimizable)
         self.optimize_button.setToolTip(
             '' if optimizable else 'PDF 等固定版式格式请直接发送原文件。'
@@ -1195,6 +1853,9 @@ class KindlePage(QWidget):
         self.progress_label.setText(message)
 
     def _on_import_done(self, summary: dict) -> None:
+        gid = int(summary.get('group_id') or 0)
+        if gid > 0:
+            self._active_group_id = gid
         self._refresh_books()
         if self.db.get_setting('kindle_auto_optimize_import', '0') == '1' and summary.get('ids'):
             self._pending_auto_optimize_ids.extend(int(value) for value in summary['ids'])
@@ -1225,6 +1886,9 @@ class KindlePage(QWidget):
             )
 
     def _on_scan_done(self, summary: dict) -> None:
+        gid = int(summary.get('group_id') or 0)
+        if gid > 0:
+            self._active_group_id = gid
         self._refresh_books()
         if self.db.get_setting('kindle_auto_optimize_import', '0') == '1' and summary.get('ids'):
             self._pending_auto_optimize_ids.extend(int(value) for value in summary['ids'])
@@ -2328,6 +2992,19 @@ class KindlePage(QWidget):
             f'TransparentToolButton:pressed{{background:{danger_pressed};}}'
         )
         self.progress.setStyleSheet(progress_style())
+        norm_border = 'rgba(255,255,255,0.08)' if dark else 'rgba(28,25,23,0.08)'
+        self.normal_bar.setStyleSheet(
+            f'#kindleNormalBar{{background:transparent;'
+            f'border-bottom:1px solid {norm_border};}}'
+        )
+        bar_bg = 'rgba(229,180,95,0.14)' if dark else 'rgba(201,138,34,0.10)'
+        bar_border = 'rgba(229,180,95,0.34)' if dark else 'rgba(166,111,20,0.28)'
+        bar_fg = '#f5d28e' if dark else '#8a5a0d'
+        self.batch_bar.setStyleSheet(
+            f'#kindleBatchBar{{background:{bar_bg};'
+            f'border-bottom:1px solid {bar_border};}}'
+        )
+        self.batch_count_label.setStyleSheet(f'color:{bar_fg}; font-size:13px;')
         if self.cover_label.pixmap().isNull():
             self.cover_label.setStyleSheet(cover_placeholder_style())
         # 刷新表格次要列与状态列的主题前景色

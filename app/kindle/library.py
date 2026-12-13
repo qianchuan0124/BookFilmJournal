@@ -441,16 +441,24 @@ class LocalLibrary:
 
     def import_paths(self, paths, copy: bool = True,
                      progress: Optional[Progress] = None,
-                     cancel=None) -> dict:
-        files = self._collect_files(paths)
-        return self.import_many(files, copy=copy, progress=progress, cancel=cancel)
+                     cancel=None, group_id: int = 0) -> dict:
+        raw_paths = [Path(item).expanduser().resolve() for item in paths]
+        files = self._collect_files(raw_paths)
+        # 通过单个非空文件夹导入时，自动以文件夹名创建一个分组并归入本次导入的书籍。
+        if not group_id and files and len(raw_paths) == 1 and raw_paths[0].is_dir():
+            folder_name = raw_paths[0].name.strip()
+            if folder_name:
+                group_id = self.db.create_local_book_group(folder_name)
+        return self.import_many(
+            files, copy=copy, progress=progress, cancel=cancel, group_id=group_id,
+        )
 
     def import_many(self, paths, copy: bool = True, progress: Optional[Progress] = None,
-                    calibre: str = '', cancel=None) -> dict:
+                    calibre: str = '', cancel=None, group_id: int = 0) -> dict:
         items = list(paths)
         summary = {
             'found': len(items), 'imported': 0, 'skipped': 0, 'failed': 0,
-            'errors': [], 'ids': [],
+            'errors': [], 'ids': [], 'group_id': int(group_id or 0),
         }
         calibre = calibre or find_calibre()
         dedup_index = self._build_dedup_index()
@@ -465,6 +473,8 @@ class LocalLibrary:
                     path, copy=copy, calibre=calibre,
                     _dedup_index=dedup_index, _record_index=record_index,
                 )
+                if group_id and book_id and created:
+                    self.db.move_local_books_to_group([int(book_id)], int(group_id))
                 if created:
                     summary['imported'] += 1
                     summary['ids'].append(int(book_id))

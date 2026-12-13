@@ -81,3 +81,55 @@ def load_book_notes(db: Database, local_book_id: int = 0,
 def count_book_notes(db: Database, local_book_id: int = 0, title: str = '') -> int:
     # 复用合并/去重后的结果，避免 Apple 与 Kindle 的完全相同划线重复计数。
     return len(load_book_notes(db, local_book_id, title))
+
+
+def count_notes_by_title(db: Database, titles) -> dict[str, int]:
+    """批量统计多个书名的去重笔记数（仅 2 次 SQL 查询，避免 N+1）。"""
+    unique_titles = {str(t) for t in titles if t}
+    if not unique_titles:
+        return {}
+    by_variant: dict[str, list[tuple[str, str, str]]] = {}
+    with db._connect() as conn:
+        for row in conn.execute(
+            "SELECT title, content FROM kindle_clippings WHERE TRIM(content) <> ''"
+        ).fetchall():
+            content = str(row['content'] or '').strip()
+            if not content:
+                continue
+            entry = ('kindle', content, '')
+            for var in set(title_variants(str(row['title'] or ''))):
+                by_variant.setdefault(var, []).append(entry)
+        for row in conn.execute(
+            "SELECT title, selected_text, note FROM book_annotations"
+            " WHERE deleted_at='' AND (TRIM(selected_text) <> '' OR TRIM(note) <> '')"
+        ).fetchall():
+            text = str(row['selected_text'] or '').strip()
+            note = str(row['note'] or '').strip()
+            if not text and not note:
+                continue
+            entry = ('apple', text, note)
+            for var in set(title_variants(str(row['title'] or ''))):
+                by_variant.setdefault(var, []).append(entry)
+
+    result: dict[str, int] = {}
+    for title in unique_titles:
+        matched: list[tuple[str, str, str]] = []
+        seen_entry_ids: set[int] = set()
+        for var in set(title_variants(title)):
+            for item in by_variant.get(var, ()):
+                oid = id(item)
+                if oid not in seen_entry_ids:
+                    seen_entry_ids.add(oid)
+                    matched.append(item)
+        if not matched:
+            result[title] = 0
+            continue
+        grouped: dict[tuple[str, str], list[str]] = {}
+        for source_key, text, note in matched:
+            grouped.setdefault((text, note), []).append(source_key)
+        total = 0
+        for sources in grouped.values():
+            apple_count = sources.count('apple')
+            total += apple_count if apple_count else len(sources)
+        result[title] = total
+    return result

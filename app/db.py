@@ -167,6 +167,12 @@ CREATE TABLE IF NOT EXISTS purged_records (
     purged_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(media_type, subject_id, status)
 );
+CREATE TABLE IF NOT EXISTS local_book_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    position INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS local_books (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
@@ -185,6 +191,8 @@ CREATE TABLE IF NOT EXISTS local_books (
     managed INTEGER NOT NULL DEFAULT 0,
     optimized_path TEXT NOT NULL DEFAULT '',
     optimized_preset TEXT NOT NULL DEFAULT '',
+    group_id INTEGER NOT NULL DEFAULT 0,
+    position INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT '',
     deleted_at TEXT NOT NULL DEFAULT ''
@@ -263,6 +271,8 @@ CREATE INDEX IF NOT EXISTS idx_plan_folders_type_position
     ON plan_folders(media_type, position);
 CREATE INDEX IF NOT EXISTS idx_local_books_deleted
     ON local_books(deleted_at);
+CREATE INDEX IF NOT EXISTS idx_local_books_group_position
+    ON local_books(group_id, position, id DESC);
 CREATE INDEX IF NOT EXISTS idx_local_books_sha
     ON local_books(sha256);
 CREATE INDEX IF NOT EXISTS idx_local_books_path
@@ -441,6 +451,11 @@ class Database:
             folder_columns = [row[1] for row in conn.execute('PRAGMA table_info(plan_folders)')]
             if 'deleted_at' not in folder_columns:
                 conn.execute("ALTER TABLE plan_folders ADD COLUMN deleted_at TEXT NOT NULL DEFAULT ''")
+            local_book_columns = [row[1] for row in conn.execute('PRAGMA table_info(local_books)')]
+            if 'group_id' not in local_book_columns:
+                conn.execute('ALTER TABLE local_books ADD COLUMN group_id INTEGER NOT NULL DEFAULT 0')
+            if 'position' not in local_book_columns:
+                conn.execute('ALTER TABLE local_books ADD COLUMN position INTEGER NOT NULL DEFAULT 0')
             orphans = conn.execute('''
                 SELECT DISTINCT media_type FROM plan_items WHERE folder_id=0
             ''').fetchall()
@@ -2387,15 +2402,127 @@ class Database:
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value
             ''', (key, value))
 
-    def list_local_books(self, search: str = '', limit: int = 2000) -> list[sqlite3.Row]:
+    def list_local_book_groups(self) -> list[sqlite3.Row]:
+        with self._connect() as conn:
+            return conn.execute(
+                'SELECT * FROM local_book_groups ORDER BY position ASC, id ASC'
+            ).fetchall()
+
+    def create_local_book_group(self, name: str) -> int:
+        clean = str(name or '').strip()
+        if not clean:
+            raise ValueError('分组名称不能为空')
+        now = _now()
+        with self._connect() as conn:
+            existing = conn.execute(
+                'SELECT id FROM local_book_groups WHERE name=?', (clean,)
+            ).fetchone()
+            if existing:
+                return int(existing['id'])
+            max_pos = conn.execute(
+                'SELECT COALESCE(MAX(position), -1) FROM local_book_groups'
+            ).fetchone()[0]
+            cursor = conn.execute(
+                'INSERT INTO local_book_groups (name, position, created_at) VALUES (?, ?, ?)',
+                (clean, int(max_pos) + 1, now),
+            )
+            return int(cursor.lastrowid or 0)
+
+    def rename_local_book_group(self, group_id: int, name: str) -> None:
+        clean = str(name or '').strip()
+        if not clean:
+            raise ValueError('分组名称不能为空')
+        with self._connect() as conn:
+            duplicate = conn.execute(
+                'SELECT id FROM local_book_groups WHERE name=? AND id<>?',
+                (clean, int(group_id)),
+            ).fetchone()
+            if duplicate:
+                raise ValueError(f'已存在同名分组「{clean}」')
+            conn.execute(
+                'UPDATE local_book_groups SET name=? WHERE id=?',
+                (clean, int(group_id)),
+            )
+
+    def delete_local_book_group(self, group_id: int) -> None:
+        """删除分组但保留书籍：组内书籍自动移回「未分组」。"""
+        now = _now()
+        with self._connect() as conn:
+            conn.execute(
+                'UPDATE local_books SET group_id=0, updated_at=? WHERE group_id=?',
+                (now, int(group_id)),
+            )
+            conn.execute(
+                'DELETE FROM local_book_groups WHERE id=?', (int(group_id),)
+            )
+
+    def move_local_books_to_group(self, book_ids: Iterable[int], group_id: int) -> None:
+        ids = [int(value) for value in book_ids if int(value) > 0]
+        if not ids:
+            return
+        now = _now()
+        placeholders = ','.join('?' for _ in ids)
+        with self._connect() as conn:
+            conn.execute(
+                f'UPDATE local_books SET group_id=?, updated_at=? WHERE id IN ({placeholders})',
+                (int(group_id), now, *ids),
+            )
+
+    def swap_local_book_group_order(self, group_id: int, direction: int) -> bool:
+        """按 direction (-1 上移 / +1 下移) 调整分组顺序。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                'SELECT id FROM local_book_groups ORDER BY position ASC, id ASC'
+            ).fetchall()
+            ordered = [int(row['id']) for row in rows]
+            if int(group_id) not in ordered:
+                return False
+            idx = ordered.index(int(group_id))
+            target = idx + (-1 if direction < 0 else 1)
+            if target < 0 or target >= len(ordered):
+                return False
+            ordered[idx], ordered[target] = ordered[target], ordered[idx]
+            for pos, gid in enumerate(ordered):
+                conn.execute(
+                    'UPDATE local_book_groups SET position=? WHERE id=?', (pos, gid)
+                )
+            return True
+
+    def reorder_local_books(self, ordered_ids: Iterable[int]) -> None:
+        """按给定顺序写入连续 position（不修改 updated_at，避免扰乱其他记录的次序兜底）。"""
+        ids = [int(value) for value in ordered_ids if int(value) > 0]
+        if not ids:
+            return
+        with self._connect() as conn:
+            for pos, bid in enumerate(ids):
+                conn.execute(
+                    'UPDATE local_books SET position=? WHERE id=?',
+                    (pos, bid),
+                )
+
+    def clear_local_books(self) -> int:
+        """一键清空活跃本地书库（软删除到回收站，可随时恢复）。"""
+        now = _now()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE local_books SET deleted_at=?, updated_at=? WHERE deleted_at=''",
+                (now, now),
+            )
+            return int(cursor.rowcount or 0)
+
+    def list_local_books(self, search: str = '', limit: int = 2000,
+                         group_id: Optional[int] = None) -> list[sqlite3.Row]:
         query = "SELECT * FROM local_books WHERE deleted_at=''"
         params: list = []
+        if group_id is not None:
+            query += ' AND group_id=?'
+            params.append(int(group_id))
         text = str(search or '').strip()
         if text:
             like = f'%{text}%'
             query += ' AND (title LIKE ? OR authors LIKE ? OR publisher LIKE ? OR tags LIKE ?)'
             params.extend([like, like, like, like])
-        query += ' ORDER BY updated_at DESC, id DESC LIMIT ?'
+        query += ' ORDER BY position ASC, updated_at DESC, id DESC LIMIT ?'
         params.append(int(limit))
         with self._connect() as conn:
             return conn.execute(query, params).fetchall()
@@ -2440,8 +2567,8 @@ class Database:
                 INSERT INTO local_books (
                     title, authors, format, path, size, sha256, cover_path,
                     publisher, language, description, series, tags, record_id, managed,
-                    optimized_path, optimized_preset, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    optimized_path, optimized_preset, group_id, position, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 str(book.get('title') or ''), str(book.get('authors') or ''),
                 str(book.get('format') or ''), path, int(book.get('size') or 0), sha,
@@ -2449,7 +2576,8 @@ class Database:
                 str(book.get('language') or ''), str(book.get('description') or ''),
                 str(book.get('series') or ''), str(book.get('tags') or ''),
                 int(book.get('record_id') or 0), int(book.get('managed') or 0),
-                '', '', now, now,
+                '', '', int(book.get('group_id') or 0), int(book.get('position') or 0),
+                now, now,
             ))
             return int(cursor.lastrowid or 0)
 
@@ -2457,7 +2585,8 @@ class Database:
         allowed = {
             'title', 'authors', 'format', 'path', 'size', 'sha256', 'cover_path',
             'publisher', 'language', 'description', 'series', 'tags', 'record_id',
-            'managed', 'optimized_path', 'optimized_preset', 'deleted_at',
+            'managed', 'optimized_path', 'optimized_preset', 'group_id', 'position',
+            'deleted_at',
         }
         updates = {key: value for key, value in fields.items() if key in allowed}
         if not updates:

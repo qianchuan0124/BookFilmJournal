@@ -48,7 +48,10 @@ COUNT_TABLES = (
     'records', 'doulists', 'doulist_items', 'plan_folders', 'plan_items',
     'book_words', 'book_meta', 'movie_meta', 'ignored_subjects', 'purged_records',
 )
-LOCAL_ONLY_TABLES = ('local_books', 'kindle_transfers', 'kindle_clippings', 'book_annotations', 'book_annotation_conflicts')
+LOCAL_ONLY_TABLES = (
+    'local_book_groups', 'local_books', 'kindle_transfers', 'kindle_clippings',
+    'book_annotations', 'book_annotation_conflicts',
+)
 
 # 只属于当前设备的设置：不写进快照，恢复时保留本机值。
 LOCAL_SETTING_KEYS = (

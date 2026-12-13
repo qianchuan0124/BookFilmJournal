@@ -40,7 +40,17 @@ class HighlightDelegate(QStyledItemDelegate):
         if not text:
             return
 
-        text_rect = option.rect.adjusted(self.PAD_X, 0, -self.PAD_X, 0)
+        if style_option.features & QStyleOptionViewItem.HasCheckIndicator:
+            check_rect = style.subElementRect(
+                QStyle.SE_ItemViewItemCheckIndicator, style_option, style_option.widget,
+            )
+            sub_text = style.subElementRect(
+                QStyle.SE_ItemViewItemText, style_option, style_option.widget,
+            )
+            left = max(check_rect.right() + 8, sub_text.left())
+            text_rect = option.rect.adjusted(left - option.rect.left(), 0, -self.PAD_X, 0)
+        else:
+            text_rect = option.rect.adjusted(self.PAD_X, 0, -self.PAD_X, 0)
         if text_rect.width() <= 0:
             return
 
