@@ -333,6 +333,7 @@ class RecordCard(CardWidget):
     link_requested = Signal(str)
     delete_requested = Signal(int)
     cover_requested = Signal(int)
+    notes_requested = Signal(int)
 
     COVER_W = 96
     COVER_H = 136
@@ -344,6 +345,7 @@ class RecordCard(CardWidget):
         self.record = record
         self.highlight = (highlight or '').strip()
         self.note_count = int(note_count or 0)
+        self._notes_action_mode = False
         self.setObjectName('recordCard')
         self.comment = record['comment'] or ''
         self.setMinimumWidth(340)
@@ -447,7 +449,8 @@ class RecordCard(CardWidget):
         cover_button.setFixedSize(24, 24)
         cover_button.setToolTip('更换封面')
         cover_button.installEventFilter(ToolTipFilter(cover_button))
-        cover_button.clicked.connect(lambda: self.cover_requested.emit(int(self.record['id'])))
+        cover_button.clicked.connect(self._on_cover_or_notes_clicked)
+        self.cover_button = cover_button
         actions.addWidget(cover_button)
         link_button = TransparentToolButton(FluentIcon.LINK, self)
         link_button.setIconSize(QSize(13, 13))
@@ -589,6 +592,21 @@ class RecordCard(CardWidget):
             self.cover_label.setPixmap(pixmap)
         except RuntimeError:
             pass
+
+    def set_notes_action_mode(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled == self._notes_action_mode:
+            return
+        self._notes_action_mode = enabled
+        self.cover_button.setIcon(FluentIcon.DOCUMENT if enabled else FluentIcon.PHOTO)
+        self.cover_button.setToolTip('查看笔记' if enabled else '更换封面')
+
+    def _on_cover_or_notes_clicked(self) -> None:
+        rid = int(self.record['id'])
+        if self._notes_action_mode:
+            self.notes_requested.emit(rid)
+        else:
+            self.cover_requested.emit(rid)
 
     def update_record(self, record, highlight: str = '', force_cover: bool = False,
                       note_count: int = None) -> None:

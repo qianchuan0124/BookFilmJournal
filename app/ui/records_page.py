@@ -287,6 +287,9 @@ class RecordsPage(QWidget):
         card.link_requested.connect(self.open_record_link)
         card.delete_requested.connect(self.delete_record)
         card.cover_requested.connect(self.change_cover)
+        card.notes_requested.connect(self.open_record_notes)
+        if self.media_type == 'book':
+            card.set_notes_action_mode(self._note_filter == 'has_notes')
         return card
 
     def _month_pages_summary(self, rows: list) -> str:
@@ -679,6 +682,9 @@ class RecordsPage(QWidget):
         if view is not None:
             view['cols'] = cols
         for header, count_label, group_widget, cards, _ in self._groups:
+            if self.media_type == 'book':
+                for card, _row in cards:
+                    card.set_notes_action_mode(note_filter == 'has_notes')
             if filtering:
                 visible = 0
                 for card, row in cards:
@@ -851,6 +857,19 @@ class RecordsPage(QWidget):
     def _on_synced(self, result: dict) -> None:
         self.refresh()
         self.synced.emit(result)
+
+    def open_record_notes(self, record_id: int) -> None:
+        row = self.db.get_record(record_id)
+        if row is None:
+            return
+        from app.ui.book_notes_dialog import BookNotesDialog
+        BookNotesDialog(
+            self.db,
+            title=str(row['title'] or ''),
+            parent=self.window(),
+        ).exec()
+        self._note_count_cache.pop(str(row['title'] or ''), None)
+        self.update_record(record_id)
 
     def open_record_detail(self, record_id: int) -> None:
         row = self.db.get_record(record_id)

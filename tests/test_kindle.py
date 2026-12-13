@@ -849,11 +849,14 @@ class KindleBackendTests(unittest.TestCase):
         self._book_with_notes()
         self.db.import_kindle_clippings([
             {'fingerprint': 'fp-seq', 'title': '三体Ⅱ·黑暗森林', 'kind': 'highlight', 'content': 'sequel note'},
+            {'fingerprint': 'fp-ed', 'title': '货币金融学', 'kind': 'highlight', 'content': 'edition note'},
         ])
-        titles = ['Book Notes', '三体', '三体Ⅱ·黑暗森林', 'No Notes']
+        titles = ['Book Notes', '三体', '三体Ⅱ·黑暗森林', '货币金融学（第十三版）', 'No Notes']
         bulk = count_notes_by_title(self.db, titles)
         for title in titles:
             self.assertEqual(bulk[title], count_book_notes(self.db, title=title), title)
+        self.assertEqual(bulk['货币金融学（第十三版）'], 1)
+        self.assertEqual(len(load_book_notes(self.db, title='货币金融学（第十三版）')), 1)
 
 
 if __name__ == '__main__':

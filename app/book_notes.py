@@ -19,22 +19,29 @@ def load_book_notes(db: Database, local_book_id: int = 0,
     """合并一本书的 Kindle 与 Apple Books 笔记，按时间倒序。"""
     items: list[dict] = []
     if title:
-        for row in db.list_kindle_clippings_for_title(title, limit=100000):
-            # 书名只做包含匹配，再按变体过滤掉「三体 → 三体Ⅱ」这类误命中。
-            if not _same_book(str(row['title'] or ''), title):
-                continue
-            content = str(row['content'] or '').strip()
-            if not content:
-                continue
-            items.append({
-                'id': int(row['id']),
-                'source_key': 'kindle',
-                'source': 'Kindle',
-                'kind': kindle_kind_label(str(row['kind'] or '')),
-                'text': content,
-                'note': '',
-                'date': str(row['added_at'] or ''),
-            })
+        seen_clipping_ids: set[int] = set()
+        variants = list(dict.fromkeys([title, *title_variants(title)]))
+        for variant in variants:
+            for row in db.list_kindle_clippings_for_title(variant, limit=100000):
+                cid = int(row['id'])
+                if cid in seen_clipping_ids:
+                    continue
+                # 书名只做包含匹配，再按变体过滤掉「三体 → 三体Ⅱ」这类误命中。
+                if not _same_book(str(row['title'] or ''), title):
+                    continue
+                content = str(row['content'] or '').strip()
+                if not content:
+                    continue
+                seen_clipping_ids.add(cid)
+                items.append({
+                    'id': cid,
+                    'source_key': 'kindle',
+                    'source': 'Kindle',
+                    'kind': kindle_kind_label(str(row['kind'] or '')),
+                    'text': content,
+                    'note': '',
+                    'date': str(row['added_at'] or ''),
+                })
     annotations = []
     if asset_id:
         annotations = db.list_book_annotations(
@@ -45,12 +52,18 @@ def load_book_notes(db: Database, local_book_id: int = 0,
             local_book_id=int(local_book_id), only_text=True, limit=100000,
         )
     if not annotations and title:
-        annotations = [
-            row for row in db.list_book_annotations(
-                title=title, only_text=True, limit=100000,
-            )
-            if _same_book(str(row['title'] or ''), title)
-        ]
+        seen_ann_ids: set[int] = set()
+        variants = list(dict.fromkeys([title, *title_variants(title)]))
+        for variant in variants:
+            for row in db.list_book_annotations(
+                title=variant, only_text=True, limit=100000,
+            ):
+                aid = int(row['id'])
+                if aid in seen_ann_ids:
+                    continue
+                if _same_book(str(row['title'] or ''), title):
+                    seen_ann_ids.add(aid)
+                    annotations.append(row)
     for row in annotations:
         text = str(row['selected_text'] or '').strip()
         note = str(row['note'] or '').strip()
