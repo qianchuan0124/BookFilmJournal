@@ -49,7 +49,8 @@ class RecordsPage(QWidget):
     # 首次只加载首屏两列卡片，滚动到底部附近时再按页自动追加，避免一次性创建全部卡片导致卡顿。
     _INITIAL_CARDS = 12
     _PAGE_SIZE = 12
-    _LOAD_MORE_MARGIN = 360
+    _MICRO_BATCH = 2
+    _LOAD_MORE_MARGIN = 720
 
     def __init__(self, db: Database, media_type: str, parent=None):
         super().__init__(parent)
@@ -63,6 +64,7 @@ class RecordsPage(QWidget):
         self._had_search = False
         self._restore_scroll = 0
         self._pump_scheduled_for = None
+        self._load_more_scheduled_for = None
         self._reflow_scheduled = False
         self.status = 'done'
         self.cards: list[RecordCard] = []
@@ -82,10 +84,7 @@ class RecordsPage(QWidget):
         title_box = QVBoxLayout()
         title_box.setSpacing(3)
         self.title_label = TitleLabel(f'{MEDIA_LABELS[media_type]}记录', self)
-        self.subtitle_label = BodyLabel('按月分组 · 双栏手账视图', self)
-        self.subtitle_label.setTextColor('#5f6b7a', '#8d95a5')
         title_box.addWidget(self.title_label)
-        title_box.addWidget(self.subtitle_label)
         header.addLayout(title_box)
         header.addStretch(1)
         done_text = '看过' if media_type == 'movie' else '读过'
@@ -461,14 +460,34 @@ class RecordsPage(QWidget):
         bar = self.scroll.verticalScrollBar()
         if bar.maximum() > 0 and bar.value() < bar.maximum() - self._LOAD_MORE_MARGIN:
             return
-        self._load_more(view)
+        self._schedule_load_more(view)
 
-    def _load_more(self, view: dict) -> None:
+    def _schedule_load_more(self, view: dict, delay: int = 0) -> None:
         if view is not self.current_view or not view['pending']:
             return
-        self._add_cards(view, self._PAGE_SIZE)
+        if self._load_more_scheduled_for is view:
+            return
+        self._load_more_scheduled_for = view
+        QTimer.singleShot(delay, lambda: self._load_more_step(view))
+
+    def _load_more_step(self, view: dict) -> None:
+        if self._load_more_scheduled_for is view:
+            self._load_more_scheduled_for = None
+        if view is not self.current_view or not view['pending'] or self._is_filtering():
+            return
+        bar = self.scroll.verticalScrollBar()
+        prev_val = bar.value()
+        self._add_cards(view, self._MICRO_BATCH, sync_cover=True)
         self._reflow_now()
+        if bar.value() != prev_val and not self._restore_scroll:
+            bar.blockSignals(True)
+            bar.setValue(min(prev_val, bar.maximum()))
+            bar.blockSignals(False)
         self._restore_scroll_if_needed()
+        if view['pending'] and (
+            bar.maximum() == 0 or bar.value() >= bar.maximum() - self._LOAD_MORE_MARGIN
+        ):
+            self._schedule_load_more(view, delay=16)
 
     def _pump(self, view: dict) -> None:
         if self._pump_scheduled_for is view:
@@ -535,9 +554,15 @@ class RecordsPage(QWidget):
             group_widget.setMinimumHeight(0)
             group_widget.setMaximumHeight(16777215)
             return
-        h = rows * RecordCard.CARD_H + max(0, rows - 1) * 14
-        if group_widget.minimumHeight() != h or group_widget.maximumHeight() != h:
-            group_widget.setFixedHeight(h)
+        # 只给下限，不给固定高度：网格需要更高时能自然撑开，不会被压出重叠。
+        grid = group_widget.layout()
+        hint = grid.sizeHint().height() if grid is not None else 0
+        formula = rows * RecordCard.CARD_H + max(0, rows - 1) * 14
+        h = max(hint, formula)
+        if group_widget.minimumHeight() != h:
+            group_widget.setMinimumHeight(h)
+        if group_widget.maximumHeight() != 16777215:
+            group_widget.setMaximumHeight(16777215)
 
     def _sync_group_height(self, group_widget: QWidget) -> None:
         grid = group_widget.layout()
@@ -821,16 +846,18 @@ class RecordsPage(QWidget):
             target_h = box.sizeHint().height() + margins.top() + margins.bottom()
             pending = any(entry['total'] > len(entry['cards'])
                           for entry in view['pending'])
-            if pending and target_h > 0:
+            if target_h > 0:
+                # 布局过程中先锁住最小高度，避免 QVBoxLayout 在旧高度里压缩分组导致上下重叠；
+                # 激活布局后再放开，恢复“建完即归零”，不会留下底部空白。
                 self.container.setMinimumHeight(target_h)
                 if self.container.height() < target_h:
                     self.container.resize(self.container.width(), target_h)
-            else:
-                self.container.setMinimumHeight(0)
             view['widget'].updateGeometry()
             self.content_layout.invalidate()
             self.content_layout.activate()
             box.activate()
+            if not pending:
+                self.container.setMinimumHeight(0)
         except RuntimeError:
             pass
 

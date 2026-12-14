@@ -255,10 +255,10 @@ class PosterWallAndReportsTests(unittest.TestCase):
             star5_empty, star4_long, star5_short, star5_cap_a,
             star5_cap_b, blank_comment, mid_comment, tiny_comment,
         ])
-        self.assertEqual(quotes_html.count('<article class="quote-card">'), 5)
+        self.assertEqual(quotes_html.count('<article class="quote-card">'), 6)
         self.assertNotIn('空白评论', quotes_html)
         self.assertNotIn('五星无评', quotes_html)
-        self.assertNotIn('极短评论', quotes_html)
+        self.assertIn('极短评论', quotes_html)
 
 
 if __name__ == '__main__':

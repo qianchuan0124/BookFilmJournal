@@ -1,6 +1,22 @@
+import json
+import random
+import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QParallelAnimationGroup,
+    QPoint,
+    QPropertyAnimation,
+    QRectF,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -13,6 +29,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QVBoxLayout,
@@ -23,16 +40,19 @@ from qfluentwidgets import (
     CaptionLabel,
     CardWidget,
     FluentIcon,
+    IconWidget,
+    IndeterminateProgressRing,
     InfoBar,
     InfoBarPosition,
     LineEdit,
     MessageBox,
     ProgressBar,
     PushButton,
-    StateToolTip,
+    StrongBodyLabel,
     SwitchButton,
     Theme,
     TitleLabel,
+    TransparentToolButton,
     isDarkTheme,
     setTheme,
 )
@@ -52,11 +72,14 @@ from app.cloud_sync import (
 )
 from app.config import APP_VERSION_TEXT, OUTPUT_DIR, ROOT
 from app.db import Database
-from app.douban import cover_file_ok, fetch_cover, fetch_subject_detail
+from app.douban import (
+    cover_file_ok, fetch_community_rating, fetch_cover, fetch_subject_detail,
+    fetch_subject_summary,
+)
 from app.excel import ExcelError, default_export_name, export_excel, import_excel
 from app.media_meta import (
-    book_pages, ensure_subject_meta, movie_duration, seed_from_doulist_items,
-    sync_book_pages,
+    book_pages, ensure_subject_meta, has_subject_meta, movie_duration,
+    seed_from_doulist_items, set_community_rating, sync_book_pages,
 )
 from app.profile import (
     DEFAULT_NAME,
@@ -119,11 +142,15 @@ def _initial_pixmap(text: str, size: int = AVATAR_SIZE) -> QPixmap:
 
 def _missing_cover_rows(db: Database) -> list[tuple[str, object]]:
     """返回封面文件缺失、需要重新下载的记录 / 豆列条目 / 计划条目。"""
+    skip = _read_skip(db, COVER_SKIP_KEY)
     rows = [('record', row) for row in db.records_with_cover_url()]
     rows.extend(('doulist', row) for row in db.doulist_items_with_cover_url())
     rows.extend(('plan', row) for row in db.plan_items_with_cover_url())
     todo = []
     for kind, row in rows:
+        key = (str(row['media_type'] or ''), str(row['subject_id'] or ''))
+        if key in skip:
+            continue
         cover_path = row['cover_path'] or ''
         if cover_path:
             path = Path(cover_path)
@@ -135,48 +162,285 @@ def _missing_cover_rows(db: Database) -> list[tuple[str, object]]:
     return todo
 
 
-class _ElidedStateToolTip(StateToolTip):
-    """固定宽度的补全提示：内容过长用「…」收尾，右侧给关闭按钮留出间距。"""
+class _ElidedStateToolTip(QFrame):
+    """精致悬浮进度胶囊：带平滑滑入/淡出动画，对齐暖纸亮色 / 深灰暗色主题。"""
 
-    MAX_WIDTH = 380
-    RIGHT_GAP = 44
+    MAX_WIDTH = 340
+    _SHADOW_PAD = 8
 
     def __init__(self, title: str, content: str, parent=None):
-        super().__init__(title, content, parent)
-        self.setFixedWidth(self.MAX_WIDTH)
-        self._layout_labels()
+        super().__init__(parent)
+        self.setObjectName('floatingStatusPill')
+        self.setFixedWidth(self.MAX_WIDTH + self._SHADOW_PAD * 2)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._done = False
+        self._closing = False
+        self._ani_group = None
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(
+            14 + self._SHADOW_PAD, 10 + self._SHADOW_PAD,
+            10 + self._SHADOW_PAD, 10 + self._SHADOW_PAD,
+        )
+        outer.setSpacing(10)
+
+        self.spinner = IndeterminateProgressRing(self)
+        self.spinner.setFixedSize(18, 18)
+        self.spinner.setStrokeWidth(2.5)
+        outer.addWidget(self.spinner, 0, Qt.AlignVCenter)
+
+        self.done_icon = IconWidget(FluentIcon.ACCEPT, self)
+        self.done_icon.setFixedSize(16, 16)
+        self.done_icon.hide()
+        outer.addWidget(self.done_icon, 0, Qt.AlignVCenter)
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(1)
+        self.titleLabel = StrongBodyLabel(title, self)
+        self.contentLabel = CaptionLabel(self)
+        text_col.addWidget(self.titleLabel)
+        text_col.addWidget(self.contentLabel)
+        outer.addLayout(text_col, 1)
+
+        self.closeButton = TransparentToolButton(FluentIcon.CLOSE, self)
+        self.closeButton.setFixedSize(24, 24)
+        self.closeButton.setIconSize(QSize(11, 11))
+        self.closeButton.clicked.connect(self.dismiss)
+        outer.addWidget(self.closeButton, 0, Qt.AlignVCenter)
+
+        self._opacity_effect = QGraphicsOpacityEffect(self)
+        self._opacity_effect.setOpacity(0.0)
+        self.setGraphicsEffect(self._opacity_effect)
+
+        self._apply_style()
+        self.setContent(content)
+        self.adjustSize()
+        if parent is not None:
+            parent.installEventFilter(self)
+
+    def _apply_style(self) -> None:
+        dark = isDarkTheme()
+        title_fg = '#f8fafc' if dark else '#1c1917'
+        sub_fg = '#a8a29e' if dark else '#57534e'
+        accent = '#e5b45f' if dark else '#c98a22'
+        self.setStyleSheet('#floatingStatusPill{background:transparent; border:none;}')
+        self.titleLabel.setStyleSheet(f'color:{title_fg}; font-size:13px; background:transparent;')
+        self.contentLabel.setStyleSheet(f'color:{sub_fg}; font-size:12px; background:transparent;')
+        self.spinner.setCustomBarColor(QColor(accent), QColor(accent))
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        dark = isDarkTheme()
+        pad = self._SHADOW_PAD
+        card_w = self.width() - pad * 2
+        card_h = self.height() - pad * 2
+
+        for step, alpha in ((5, 22), (3, 30)):
+            s_rect = QRectF(pad - step * 0.35, pad + 2 + step * 0.5,
+                            card_w + step * 0.7, card_h)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(0, 0, 0, alpha if dark else 14))
+            painter.drawRoundedRect(s_rect, 12, 12)
+
+        card_rect = QRectF(pad, pad, card_w, card_h)
+        bg = QColor('#26282e') if dark else QColor('#fdfcf9')
+        border = QColor(255, 255, 255, 32) if dark else QColor(28, 25, 23, 30)
+        painter.setBrush(bg)
+        painter.setPen(border)
+        painter.drawRoundedRect(card_rect, 12, 12)
+        painter.end()
+
+    def setTitle(self, title: str) -> None:  # noqa: N802 - Qt 命名
+        self.titleLabel.setText(str(title))
 
     def setContent(self, content: str) -> None:  # noqa: N802 - Qt 命名
+        max_text_w = self.MAX_WIDTH - 86
         metrics = QFontMetrics(self.contentLabel.font())
-        text = metrics.elidedText(str(content), Qt.ElideRight,
-                                  self.MAX_WIDTH - self.RIGHT_GAP)
-        super().setContent(text)
+        text = metrics.elidedText(str(content), Qt.ElideRight, max_text_w)
+        self.contentLabel.setText(text)
         self.contentLabel.setToolTip(str(content))
-        self.setFixedWidth(self.MAX_WIDTH)
-        self._layout_labels()
 
-    def _layout_labels(self) -> None:
-        self.titleLabel.move(32, 9)
-        self.contentLabel.move(12, 27)
-        self.closeButton.move(self.width() - 24, 19)
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().showEvent(event)
+        if not self._closing:
+            self._animate_in()
 
-def missing_metadata_counts(db: Database) -> tuple[int, int, int]:
-    """统计缺失的封面张数、书籍页数与影片时长，用于同步后自动补全。"""
+    def _animate_in(self) -> None:
+        if self._ani_group is not None:
+            self._ani_group.stop()
+        end_pos = self.getSuitablePos()
+        start_pos = end_pos + QPoint(28, 0)
+        self.move(start_pos)
+        group = QParallelAnimationGroup(self)
+        pos_ani = QPropertyAnimation(self, b'pos', group)
+        pos_ani.setDuration(240)
+        pos_ani.setStartValue(start_pos)
+        pos_ani.setEndValue(end_pos)
+        pos_ani.setEasingCurve(QEasingCurve.OutCubic)
+        op_ani = QPropertyAnimation(self._opacity_effect, b'opacity', group)
+        op_ani.setDuration(220)
+        op_ani.setStartValue(0.0)
+        op_ani.setEndValue(1.0)
+        op_ani.setEasingCurve(QEasingCurve.OutCubic)
+        group.addAnimation(pos_ani)
+        group.addAnimation(op_ani)
+        self._ani_group = group
+        group.start()
+
+    def dismiss(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        if self._ani_group is not None:
+            self._ani_group.stop()
+        start_pos = self.pos()
+        end_pos = start_pos + QPoint(28, 0)
+        group = QParallelAnimationGroup(self)
+        pos_ani = QPropertyAnimation(self, b'pos', group)
+        pos_ani.setDuration(200)
+        pos_ani.setStartValue(start_pos)
+        pos_ani.setEndValue(end_pos)
+        pos_ani.setEasingCurve(QEasingCurve.InCubic)
+        op_ani = QPropertyAnimation(self._opacity_effect, b'opacity', group)
+        op_ani.setDuration(200)
+        op_ani.setStartValue(self._opacity_effect.opacity())
+        op_ani.setEndValue(0.0)
+        op_ani.setEasingCurve(QEasingCurve.InCubic)
+        group.addAnimation(pos_ani)
+        group.addAnimation(op_ani)
+        group.finished.connect(self._finish_close)
+        self._ani_group = group
+        group.start()
+
+    def _finish_close(self) -> None:
+        try:
+            super().close()
+            self.deleteLater()
+        except RuntimeError:
+            pass
+
+    def setState(self, is_done: bool = False) -> None:  # noqa: N802 - Qt 命名
+        self._done = bool(is_done)
+        if self._done:
+            self.spinner.stop()
+            self.spinner.hide()
+            self.done_icon.show()
+            QTimer.singleShot(1200, self.dismiss)
+
+    def getSuitablePos(self) -> QPoint:  # noqa: N802 - 兼容调用
+        parent = self.parentWidget()
+        pad = self._SHADOW_PAD
+        if parent is None:
+            return QPoint(24 - pad, 54 - pad)
+        x = max(16, parent.width() - self.MAX_WIDTH - 24) - pad
+        return QPoint(x, 54 - pad)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt 命名
+        if obj is self.parentWidget() and event.type() == QEvent.Resize and self.isVisible() and not self._closing:
+            self.move(self.getSuitablePos())
+        return super().eventFilter(obj, event)
+
+SUMMARY_SKIP_KEY = 'summary_skip_ids'
+RATING_SKIP_KEY = 'rating_skip_ids'
+COVER_SKIP_KEY = 'cover_skip_ids'
+FAIL_COUNTS_KEY = 'backfill_fail_counts'
+_MAX_FAILS_BEFORE_SKIP = 3
+_MAX_ITEMS_PER_ROUND = 40
+_COOLDOWN_SECONDS = 20 * 60
+_RATE_LIMIT_UNTIL = 0.0
+
+
+def _read_skip(db: Database, key: str) -> set:
+    try:
+        raw = db.get_setting(key) or '[]'
+        return {tuple(item) for item in json.loads(raw)
+                if isinstance(item, (list, tuple)) and len(item) == 2}
+    except (ValueError, TypeError):
+        return set()
+
+
+def _write_skip(db: Database, key: str, keys) -> None:
+    skip = _read_skip(db, key)
+    skip.update(keys)
+    db.set_setting(key, json.dumps([list(k) for k in skip]))
+
+
+def _record_failures(db: Database, kind: str, skip_key: str,
+                     failed_keys, succeeded_keys=()) -> None:
+    """连续多次抓不到的条目自动晋升进 skip 名单，避免一直无效重试。"""
+    if not failed_keys and not succeeded_keys:
+        return
+    try:
+        counts = json.loads(db.get_setting(FAIL_COUNTS_KEY) or '{}')
+        if not isinstance(counts, dict):
+            counts = {}
+    except (ValueError, TypeError):
+        counts = {}
+    changed = False
+    for mt, sid in succeeded_keys:
+        k = f'{kind}:{mt}:{sid}'
+        if k in counts:
+            counts.pop(k, None)
+            changed = True
+    promoted = []
+    for mt, sid in failed_keys:
+        k = f'{kind}:{mt}:{sid}'
+        n = int(counts.get(k, 0) or 0) + 1
+        if n >= _MAX_FAILS_BEFORE_SKIP:
+            counts.pop(k, None)
+            promoted.append((mt, sid))
+        else:
+            counts[k] = n
+        changed = True
+    if changed:
+        db.set_setting(FAIL_COUNTS_KEY, json.dumps(counts))
+    if promoted:
+        _write_skip(db, skip_key, promoted)
+
+
+def missing_metadata_counts(db: Database) -> tuple[int, int, int, int, int]:
+    """统计缺失的封面、页数、时长、豆瓣评分与简介，用于同步后自动补全。"""
     covers = len(_missing_cover_rows(db))
     pages = sum(1 for subject in db.book_subjects_for_meta()
-                if book_pages(subject['subject_id']) is None)
+                if not has_subject_meta('book', subject['subject_id']))
     durations = sum(1 for subject in db.movie_subjects_for_meta()
-                    if movie_duration(subject['subject_id']) is None)
-    return covers, pages, durations
+                    if not has_subject_meta('movie', subject['subject_id']))
+    try:
+        rating_skip = {tuple(item) for item in
+                       json.loads(db.get_setting(RATING_SKIP_KEY) or '[]')}
+    except (ValueError, TypeError):
+        rating_skip = set()
+    ratings = len([pair for pair in db.subjects_missing_community_rating(records_only=True)
+                   if tuple(pair) not in rating_skip])
+    try:
+        skip = {tuple(item) for item in json.loads(db.get_setting(SUMMARY_SKIP_KEY) or '[]')}
+    except (ValueError, TypeError):
+        skip = set()
+    pending = ({(mt, sid) for mt, sid, _t in db.subjects_missing_summary()}
+               | set(db.items_missing_summary())) - skip
+    summaries = len(pending)
+    return covers, pages, durations, ratings, summaries
 
 
 class BackfillWorker(QThread):
     progress = Signal(str, int, int)
-    done = Signal(int, int, int, int)
+    done = Signal(int, int, int, int, int, int)
 
     def __init__(self, db: Database, parent=None):
         super().__init__(parent)
         self.db = db
+        self._stop = False
+
+    def stop(self) -> None:
+        """请求尽快结束（退出应用时用）：每轮循环和长等待都会检查。"""
+        self._stop = True
+
+    def _sleep(self, seconds: float) -> None:
+        end = time.monotonic() + max(0.0, seconds)
+        while not self._stop and time.monotonic() < end:
+            time.sleep(0.1)
 
     def _cover_rows(self) -> list[tuple[str, object]]:
         return _missing_cover_rows(self.db)
@@ -185,8 +449,14 @@ class BackfillWorker(QThread):
         todo = self._cover_rows()
         downloaded = 0
         failed = 0
+        dead = []
+        ok_keys = []
+        retry_failed = []
         for index, (kind, row) in enumerate(todo, 1):
+            if self._stop:
+                break
             self.progress.emit(f'正在补全封面 {index}/{len(todo)}…', index, len(todo))
+            key = (str(row['media_type'] or ''), str(row['subject_id'] or ''))
             cover_url = (row['cover_url'] or '').strip()
             if not cover_url:
                 # 快照里没带封面地址（iOS 备份的计划条目常见），先解析条目详情拿封面地址。
@@ -197,8 +467,11 @@ class BackfillWorker(QThread):
                     )
                     cover_url = (detail.get('cover_url') or '').strip()
                 except Exception:  # noqa: BLE001 - 单条失败不影响整体
-                    cover_url = ''
+                    retry_failed.append(key)
+                    failed += 1
+                    continue
                 if not cover_url:
+                    dead.append(key)
                     failed += 1
                     continue
             path = fetch_cover(
@@ -206,6 +479,7 @@ class BackfillWorker(QThread):
                 row['url'] or '',
             )
             if not path:
+                dead.append(key)
                 failed += 1
                 continue
             if kind == 'record':
@@ -214,7 +488,11 @@ class BackfillWorker(QThread):
                 self.db.set_doulist_item_cover(int(row['id']), path, cover_url)
             else:
                 self.db.set_plan_item_cover(int(row['id']), path, cover_url)
+            ok_keys.append(key)
             downloaded += 1
+        if dead:
+            _write_skip(self.db, COVER_SKIP_KEY, dead)
+        _record_failures(self.db, 'cover', COVER_SKIP_KEY, retry_failed, ok_keys)
         return downloaded, failed
 
     def _backfill_pages(self) -> tuple[int, int]:
@@ -225,7 +503,7 @@ class BackfillWorker(QThread):
         result = ensure_subject_meta(
             'book', missing,
             progress=lambda message, index, total: self.progress.emit(message, index, total),
-            db=self.db,
+            db=self.db, should_stop=lambda: self._stop,
         )
         return int(result.get('fetched', 0)), int(result.get('failed', 0))
 
@@ -237,17 +515,138 @@ class BackfillWorker(QThread):
         result = ensure_subject_meta(
             'movie', missing,
             progress=lambda message, index, total: self.progress.emit(message, index, total),
-            db=self.db,
+            db=self.db, should_stop=lambda: self._stop,
         )
         return int(result.get('fetched', 0)), int(result.get('failed', 0))
+
+    def _backfill_ratings(self) -> tuple[int, int]:
+        """补豆瓣条目评分：影视走 subject_abstract，书籍走 rexxar，轻量且互不影响。"""
+        skip = _read_skip(self.db, RATING_SKIP_KEY)
+        missing = [(mt, sid) for mt, sid in
+                   self.db.subjects_missing_community_rating(records_only=True)
+                   if (mt, sid) not in skip][:_MAX_ITEMS_PER_ROUND]
+        total = len(missing)
+        if not total:
+            return 0, 0
+        fetched = failed = 0
+        dead = []
+        ok_keys = []
+        retry_failed = []
+        blocked = set()
+        for index, (media_type, subject_id) in enumerate(missing, 1):
+            if self._stop:
+                break
+            if media_type in blocked:
+                continue
+            self.progress.emit(f'补全豆瓣评分 {index}/{total}', index, total)
+            cookie = self.db.get_setting('douban_cookie') or ''
+            score = fetch_community_rating(media_type, subject_id, cookie=cookie)
+            if score is None:
+                # 风控：等一会儿再试一次，仍失败才暂停该类型。
+                self._sleep(20)
+                score = fetch_community_rating(media_type, subject_id, cookie=cookie)
+            if score is None:
+                blocked.add(media_type)
+                retry_failed.append((media_type, subject_id))
+                continue
+            if score > 0:
+                set_community_rating(media_type, subject_id, score, db=self.db)
+                ok_keys.append((media_type, subject_id))
+                fetched += 1
+            else:
+                # 未上映/无人评分：记下来别再反复请求。
+                dead.append((media_type, subject_id))
+                failed += 1
+            self._sleep(random.uniform(2.0, 3.0))
+        if blocked:
+            global _RATE_LIMIT_UNTIL
+            _RATE_LIMIT_UNTIL = time.monotonic() + _COOLDOWN_SECONDS
+        if dead:
+            _write_skip(self.db, RATING_SKIP_KEY, dead)
+        _record_failures(self.db, 'rating', RATING_SKIP_KEY, retry_failed, ok_keys)
+        return fetched, failed
+
+    def _backfill_summaries(self) -> tuple[int, int]:
+        """补豆瓣简介：先修“抓短了”的，再补空槽；风控时按类型暂停。"""
+        skip = _read_skip(self.db, SUMMARY_SKIP_KEY)
+        seen = set()
+        todo = []
+        for key in self.db.short_summary_subjects():
+            if key not in seen and key not in skip:
+                seen.add(key)
+                todo.append(key)
+        for media_type, subject_id, _title in self.db.subjects_missing_summary():
+            key = (media_type, subject_id)
+            if key not in seen and key not in skip:
+                seen.add(key)
+                todo.append(key)
+        for key in self.db.items_missing_summary():
+            if key not in seen and key not in skip:
+                seen.add(key)
+                todo.append(key)
+        # 每轮最多补全有限条数，优先主记录库，避免大书库或大豆列一次性触发风控。
+        todo = todo[:_MAX_ITEMS_PER_ROUND]
+        total = len(todo)
+        if not total:
+            return 0, 0
+        fetched = failed = 0
+        dead = []
+        ok_keys = []
+        retry_failed = []
+        blocked = set()
+        for index, (media_type, subject_id) in enumerate(todo, 1):
+            if self._stop:
+                break
+            if media_type in blocked:
+                continue
+            self.progress.emit(f'补全豆瓣简介 {index}/{total}', index, total)
+            cookie = self.db.get_setting('douban_cookie') or ''
+            text = fetch_subject_summary(media_type, subject_id, cookie=cookie)
+            if text is None:
+                self._sleep(20)
+                text = fetch_subject_summary(media_type, subject_id, cookie=cookie)
+            if text is None:
+                blocked.add(media_type)
+                retry_failed.append((media_type, subject_id))
+                continue
+            changed = 0
+            if text:
+                changed += self.db.set_record_summary(media_type, subject_id, text)
+                changed += self.db.set_item_summary(media_type, subject_id, text)
+            if changed:
+                ok_keys.append((media_type, subject_id))
+                fetched += 1
+            else:
+                # 豆瓣确实没有更长简介：记住，避免每次启动重抓。
+                dead.append((media_type, subject_id))
+                failed += 1
+            self._sleep(random.uniform(2.0, 3.0))
+        if blocked:
+            global _RATE_LIMIT_UNTIL
+            _RATE_LIMIT_UNTIL = time.monotonic() + _COOLDOWN_SECONDS
+        if dead:
+            _write_skip(self.db, SUMMARY_SKIP_KEY, dead)
+        _record_failures(self.db, 'summary', SUMMARY_SKIP_KEY, retry_failed, ok_keys)
+        return fetched, failed
 
     def run(self) -> None:
         # 豆列条目已带页数/时长时直接补种，避免重复联网抓详情。
         seed_from_doulist_items(self.db)
-        covers, cover_failed = self._backfill_covers()
-        pages, page_failed = self._backfill_pages()
-        durations, duration_failed = self._backfill_durations()
-        self.done.emit(covers, pages, durations, cover_failed + page_failed + duration_failed)
+        covers = pages = durations = ratings = summaries = 0
+        cover_failed = page_failed = duration_failed = rating_failed = summary_failed = 0
+        if not self._stop:
+            covers, cover_failed = self._backfill_covers()
+        if not self._stop:
+            pages, page_failed = self._backfill_pages()
+        if not self._stop:
+            durations, duration_failed = self._backfill_durations()
+        if not self._stop:
+            ratings, rating_failed = self._backfill_ratings()
+        if not self._stop:
+            summaries, summary_failed = self._backfill_summaries()
+        self.done.emit(covers, pages, durations, ratings, summaries,
+                       cover_failed + page_failed + duration_failed + rating_failed
+                       + summary_failed)
 
 
 class DataPage(QWidget):
@@ -784,16 +1183,27 @@ class DataPage(QWidget):
         self.excel_status.setText('导入完成：' + message)
         InfoBar.success('导入完成', message, parent=self, position=InfoBarPosition.TOP, duration=8000)
 
-    def auto_backfill(self, restored: bool = False) -> None:
+    def stop_backfill(self) -> None:
+        worker = self._backfill_worker
+        if worker is not None and worker.isRunning():
+            worker.stop()
+            # 先给网络请求收尾的时间，超时就强制结束（只在退出应用时走到）。
+            if not worker.wait(8000):
+                worker.terminate()
+                worker.wait(1500)
+
+    def auto_backfill(self, restored: bool = False, silent: bool = True) -> None:
         """同步/恢复后自动检查并补全封面、页数、时长（无需用户确认）。"""
         if self._backfill_worker is not None and self._backfill_worker.isRunning():
             return
+        if silent and time.monotonic() < _RATE_LIMIT_UNTIL:
+            return
         seed_from_doulist_items(self.db)
-        covers, pages, durations = missing_metadata_counts(self.db)
-        if not (covers or pages or durations):
+        covers, pages, durations, ratings, summaries = missing_metadata_counts(self.db)
+        if not (covers or pages or durations or ratings or summaries):
             return
         # 进度统一由右上角悬浮窗展示，这里不再额外弹提示条。
-        self.backfill_metadata(reason='restore')
+        self.backfill_metadata(reason='restore' if restored else 'auto')
 
     def backfill_metadata(self, reason: str = 'import') -> None:
         if self._backfill_worker is not None and self._backfill_worker.isRunning():
@@ -801,13 +1211,14 @@ class DataPage(QWidget):
         self._backfill_reason = reason
         self.backfill_progress.setRange(0, 0)  # 未知总数时先走不确定进度
         self.backfill_progress.setVisible(True)
-        if reason == 'restore':
+        if reason in ('restore', 'auto'):
             self.sync_status.setText('正在从豆瓣补全封面与页数…')
         else:
             self.excel_status.setText('正在从豆瓣补全封面与页数…')
-        self._backfill_tip = _ElidedStateToolTip('正在补全', '正在从豆瓣补全封面与页数…', self.window())
-        self._backfill_tip.move(self._backfill_tip.getSuitablePos())
-        self._backfill_tip.show()
+        if reason != 'auto':
+            self._backfill_tip = _ElidedStateToolTip('正在补全', '正在从豆瓣补全封面与页数…', self.window())
+            self._backfill_tip.move(self._backfill_tip.getSuitablePos())
+            self._backfill_tip.show()
         self._backfill_worker = BackfillWorker(self.db, self)
         self._backfill_worker.progress.connect(self._on_backfill_progress)
         self._backfill_worker.done.connect(self._on_backfill_done)
@@ -829,8 +1240,10 @@ class DataPage(QWidget):
             self.excel_status.setText(text)
 
     def _on_backfill_done(self, covers: int, pages: int, durations: int = 0,
+                          ratings: int = 0, summaries: int = 0,
                           failed: int = 0) -> None:
-        restore = getattr(self, '_backfill_reason', 'import') == 'restore'
+        reason = getattr(self, '_backfill_reason', 'import')
+        restore = reason in ('restore', 'auto')
         # done 是在线程 run() 末尾发出的，这里先清掉引用，避免 refresh_sync 误判“仍在补全”。
         self._backfill_worker = None
         if self._backfill_tip is not None:
@@ -850,8 +1263,14 @@ class DataPage(QWidget):
             parts.append(f'页数 {pages} 条')
         if durations:
             parts.append(f'时长 {durations} 条')
+        if ratings:
+            parts.append(f'豆瓣评分 {ratings} 条')
+        if summaries:
+            parts.append(f'豆瓣简介 {summaries} 条')
         done_text = '已从豆瓣补全' + '、'.join(parts) if parts else ''
         if failed:
+            if reason == 'auto' and not done_text:
+                return
             hint = '可稍后重试。'
             if not (self.db.get_setting('douban_cookie') or '').strip():
                 hint = '可登录豆瓣并同步一次，或稍后重试。'
@@ -863,7 +1282,7 @@ class DataPage(QWidget):
         elif done_text:
             InfoBar.success('信息已补全', done_text + '。', parent=self,
                             position=InfoBarPosition.TOP, duration=5000)
-        else:
+        elif reason != 'auto':
             # 没有可补的内容时也要给反馈，避免看起来像卡住。
             InfoBar.info('无需补全', '本机封面与页数都是完整的。', parent=self,
                          position=InfoBarPosition.TOP, duration=4000)

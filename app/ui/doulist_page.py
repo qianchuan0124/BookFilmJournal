@@ -17,7 +17,11 @@ from qfluentwidgets import (
 
 from app.config import MEDIA_LABELS, MEDIA_NOUNS, READ_LABELS, ROOT
 from app.db import Database
-from app.media_meta import book_item_stats, movie_item_stats
+from app.top250 import rank_of
+from app.ui.badges import BadgeLabel
+from app.ui.formatting import display_title, item_summary
+from app.media_meta import book_item_stats, community_rating, movie_item_stats
+from app.ui.drag_sort import DragReorderController
 from app.ui.dialogs import (
     MediaMetaDialog, PlanFolderPickerDialog, SyncDialog, open_item_detail,
     open_record_detail,
@@ -26,7 +30,7 @@ from app.ui.read_stamp import ReadStamp
 from app.ui.record_card import _apply_tone, _cover_bg_color, _cover_pixmap, _elide_to_lines, _text_label
 from app.ui.scroll_area import SmoothScrollArea
 from app.ui.segmented import SegmentedSwitch
-from app.ui.styles import progress_style, surface_style, primary_button
+from app.ui.styles import connect_theme_weak, progress_style, surface_style, primary_button
 
 RELATION_LABELS = {'created': '我创建的', 'followed': '我关注的'}
 RELATION_COLORS = {'created': ('#b07c20', '#e5b45f'),
@@ -72,7 +76,6 @@ def _doulist_cover_pixmap(items, width: int, height: int) -> QPixmap:
 
 class DoulistListCard(QFrame):
     open_requested = Signal(int)
-    move_requested = Signal(int, int)
     delete_requested = Signal(int)
 
     def __init__(self, doulist, items, parent=None):
@@ -83,21 +86,24 @@ class DoulistListCard(QFrame):
         self.setCursor(Qt.PointingHandCursor)
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setStyleSheet(surface_style('doulistListCard', 12))
-        qconfig.themeChanged.connect(self._apply_theme)
+        connect_theme_weak(self)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setContentsMargins(12, 12, 12, 10)
         layout.setSpacing(8)
         collage = QLabel(self)
-        collage.setFixedSize(194, 272)
-        collage.setPixmap(_doulist_cover_pixmap(items, 194, 272))
-        collage.setStyleSheet(f'background:{_cover_bg_color()}; border-radius:7px;')
+        collage.setFixedSize(190, 266)
+        collage.setPixmap(_doulist_cover_pixmap(items, 190, 266))
+        collage.setStyleSheet(f'background:{_cover_bg_color()}; border-radius:8px;')
         layout.addWidget(collage)
         title = _text_label(self, '', size=14, weight=QFont.Weight.DemiBold, tone='title')
         title.setWordWrap(True)
-        title.setText(_elide_to_lines(title, doulist['title'] or '', 194, 2))
+        title.setFixedHeight(40)
+        title.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        title.setText(_elide_to_lines(title, doulist['title'] or '', 190, 2))
         title.setToolTip(doulist['title'] or '')
         layout.addWidget(title)
         footer = QHBoxLayout()
+        footer.setSpacing(6)
         relation = _text_label(
             self, RELATION_LABELS.get(doulist['relation'], '豆列'),
             colors=RELATION_COLORS.get(doulist['relation'], ('#5f6b7a', '#8d95a5')))
@@ -109,10 +115,10 @@ class DoulistListCard(QFrame):
         total = int(doulist['local_count'] or 0)
         read = min(total, int(doulist['read_count'] or 0))
         stats = _text_label(self, _count_text(doulist['media_type'], read, total),
-                            colors=('#4b5563', '#b9b5aa'))
+                            colors=('#57534e', '#b9b5aa'))
         layout.addWidget(stats)
         progress = QProgressBar(self)
-        progress.setFixedHeight(7)
+        progress.setFixedHeight(5)
         progress.setRange(0, max(1, total))
         progress.setValue(read)
         progress.setTextVisible(False)
@@ -125,21 +131,9 @@ class DoulistListCard(QFrame):
                 self, '已看完' if doulist['media_type'] == 'movie' else '已读完',
                 colors=('#4f7d3a', '#7fae68'))
             footer.addWidget(complete)
-        up_button = TransparentToolButton(FluentIcon.UP, self)
-        up_button.setIconSize(QSize(12, 12))
-        up_button.setFixedSize(20, 20)
-        up_button.setToolTip('上移豆列')
-        up_button.clicked.connect(lambda: self.move_requested.emit(int(doulist['id']), -1))
-        footer.addWidget(up_button)
-        down_button = TransparentToolButton(FluentIcon.DOWN, self)
-        down_button.setIconSize(QSize(12, 12))
-        down_button.setFixedSize(20, 20)
-        down_button.setToolTip('下移豆列')
-        down_button.clicked.connect(lambda: self.move_requested.emit(int(doulist['id']), 1))
-        footer.addWidget(down_button)
         delete_button = TransparentToolButton(FluentIcon.DELETE, self)
         delete_button.setIconSize(QSize(12, 12))
-        delete_button.setFixedSize(20, 20)
+        delete_button.setFixedSize(24, 24)
         delete_button.setToolTip('删除豆列（移到回收站）')
         delete_button.clicked.connect(
             lambda: self.delete_requested.emit(int(doulist['id']))
@@ -164,10 +158,32 @@ class DoulistListCard(QFrame):
 
 
 class DoulistDetailRow(QFrame):
-    move_requested = Signal(int, int)
     edit_requested = Signal(int)
     open_requested = Signal(object)
     plan_requested = Signal(object)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self._reelide)
+
+    def _reelide(self) -> None:
+        try:
+            title = getattr(self, '_title_label', None)
+            if title is not None:
+                limit = int(self.width() * 0.55) if self.width() else 0
+                if limit >= 80:
+                    title.setMaximumWidth(limit)
+                    title.setText(QFontMetrics(title.font()).elidedText(
+                        self._title_text, Qt.ElideRight, limit))
+            subtitle = getattr(self, '_subtitle_label', None)
+            if subtitle is not None and subtitle.width() > 80:
+                subtitle.setText(QFontMetrics(subtitle.font()).elidedText(
+                    self._subtitle_text, Qt.ElideRight, subtitle.width()))
+            comment = getattr(self, '_comment_label', None)
+            if comment is not None and comment.width() > 80:
+                _elide_to_lines(comment, self._comment_text, comment.width(), 2)
+        except RuntimeError:
+            pass
 
     def __init__(self, item, word_counts=None, movie_intros=None, parent=None,
                  record_intros=None):
@@ -181,7 +197,7 @@ class DoulistDetailRow(QFrame):
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip('点击查看条目详情')
         self.setStyleSheet(surface_style('doulistDetailRow', 10))
-        qconfig.themeChanged.connect(self._apply_theme)
+        connect_theme_weak(self)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 12, 14, 12)
         layout.setSpacing(14)
@@ -196,13 +212,26 @@ class DoulistDetailRow(QFrame):
         info.setSpacing(5)
         title = StrongBodyLabel('', self)
         metrics = QFontMetrics(title.font())
-        title.setText(metrics.elidedText(item['title'] or '', Qt.ElideRight, 760))
+        self._title_label = title
+        self._title_text = display_title(item['title'] or '')
+        title.setText(metrics.elidedText(self._title_text, Qt.ElideRight, 760))
         title.setToolTip(item['title'] or '')
-        info.addWidget(title)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        title_row.addWidget(title)
+        top_rank = rank_of(item['media_type'], item['subject_id'])
+        if top_rank:
+            badge = BadgeLabel('TOP250', self)
+            badge.setToolTip(f'豆瓣 Top250 第 {top_rank} 名')
+            title_row.addWidget(badge, 0, Qt.AlignVCenter)
+        title_row.addStretch(1)
+        info.addLayout(title_row)
         subtitle = CaptionLabel('', self)
         intro_text = (item['intro'] or ''
                       or record_intros.get(str(item['subject_id']), '')
                       or '暂无简介')
+        self._subtitle_label = subtitle
+        self._subtitle_text = intro_text
         subtitle.setText(metrics.elidedText(intro_text, Qt.ElideRight, 760))
         subtitle.setTextColor('#5f6b7a', '#8d95a5')
         info.addWidget(subtitle)
@@ -217,14 +246,24 @@ class DoulistDetailRow(QFrame):
                                      item['release_date'] or '', item['year'] or '')
         else:
             stats = ''
+        if not int(item['read_rating'] or 0):
+            douban_score = community_rating(item['media_type'], item['subject_id'])
+            if douban_score > 0:
+                stats = (f'{stats} · 豆瓣 {douban_score:.1f}' if stats
+                         else f'豆瓣 {douban_score:.1f}')
         if stats:
             stats_label = CaptionLabel(stats, self)
             stats_label.setTextColor('#5f6b7a', '#8d95a5')
             info.addWidget(stats_label)
-        if item['comment']:
+        read_comment = (item['read_comment'] or '').strip() if 'read_comment' in item.keys() else ''
+        comment_text = item['comment'] or read_comment or item_summary(item)
+        if comment_text:
             comment = CaptionLabel('', self)
-            comment.setText(metrics.elidedText(item['comment'], Qt.ElideRight, 760))
+            comment.setWordWrap(True)
+            _elide_to_lines(comment, comment_text, 760, 2)
             comment.setTextColor('#7a7466', '#c9c5bb')
+            self._comment_label = comment
+            self._comment_text = comment_text
             info.addWidget(comment)
         info.addStretch(1)
         footer = QHBoxLayout()
@@ -247,18 +286,6 @@ class DoulistDetailRow(QFrame):
             plan_button.clicked.connect(
                 lambda: self.plan_requested.emit(self.item))
             footer.addWidget(plan_button)
-        up_button = TransparentToolButton(FluentIcon.UP, self)
-        up_button.setIconSize(QSize(12, 12))
-        up_button.setFixedSize(20, 20)
-        up_button.setToolTip('上移条目')
-        up_button.clicked.connect(lambda: self.move_requested.emit(int(item['id']), -1))
-        footer.addWidget(up_button)
-        down_button = TransparentToolButton(FluentIcon.DOWN, self)
-        down_button.setIconSize(QSize(12, 12))
-        down_button.setFixedSize(20, 20)
-        down_button.setToolTip('下移条目')
-        down_button.clicked.connect(lambda: self.move_requested.emit(int(item['id']), 1))
-        footer.addWidget(down_button)
         footer.addStretch(1)
         info.addLayout(footer)
         layout.addLayout(info, 1)
@@ -268,6 +295,8 @@ class DoulistDetailRow(QFrame):
                 item['media_type'], item['read_date'] or '', item['read_rating'] or 0, 96, self
             )
             layout.addWidget(stamp, 0, Qt.AlignVCenter)
+
+        QTimer.singleShot(0, self._reelide)
 
     def _apply_theme(self, *_) -> None:
         self.setStyleSheet(surface_style('doulistDetailRow', 10))
@@ -300,9 +329,10 @@ class DoulistPage(QWidget):
         self._card_generation = 0
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(32, 26, 32, 26)
+        root.setContentsMargins(20, 26, 20, 26)
         root.setSpacing(12)
         header = QHBoxLayout()
+        header.setContentsMargins(12, 0, 12, 0)
         title_box = QVBoxLayout()
         title_box.setSpacing(3)
         title_box.addWidget(TitleLabel('豆列', self))
@@ -346,7 +376,7 @@ class DoulistPage(QWidget):
         self.outer_container = QWidget()
         self.outer_container.setStyleSheet('background:transparent;')
         self.outer_layout = QVBoxLayout(self.outer_container)
-        self.outer_layout.setContentsMargins(0, 6, 0, 20)
+        self.outer_layout.setContentsMargins(0, 6, 16, 20)
         self.outer_layout.setSpacing(14)
         self.outer_layout.addStretch(1)
         self.outer_scroll.setWidget(self.outer_container)
@@ -357,13 +387,13 @@ class DoulistPage(QWidget):
         page = QWidget(self)
         page.setStyleSheet('background:transparent;')
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(12, 0, 12, 0)
         layout.setSpacing(10)
         bar = QHBoxLayout()
         bar.setSpacing(8)
         self.back_button = TransparentToolButton(FluentIcon.LEFT_ARROW, page)
         self.back_button.setToolTip('返回豆列列表')
-        self.back_button.clicked.connect(self.show_outer)
+        self.back_button.clicked.connect(self._on_back_clicked)
         bar.addWidget(self.back_button)
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
@@ -397,11 +427,14 @@ class DoulistPage(QWidget):
         self.detail_container = QWidget()
         self.detail_container.setStyleSheet('background:transparent;')
         self.detail_layout = QVBoxLayout(self.detail_container)
-        self.detail_layout.setContentsMargins(0, 6, 0, 20)
+        self.detail_layout.setContentsMargins(0, 6, 16, 20)
         self.detail_layout.setSpacing(10)
         self.detail_layout.addStretch(1)
         self.detail_scroll.setWidget(self.detail_container)
         layout.addWidget(self.detail_scroll, 1)
+        self._drag = DragReorderController(
+            self.detail_container, self.detail_layout, self._on_items_reordered, self,
+            scroll_area=self.detail_scroll)
         return page
 
     def _clear_layout(self, layout) -> None:
@@ -418,6 +451,8 @@ class DoulistPage(QWidget):
         self._build_outer_grid()
 
     def _build_outer_grid(self) -> None:
+        if getattr(self, '_flow_drag', None) is not None:
+            self._flow_drag.clear()
         self._clear_layout(self.outer_layout)
         self._cards = []
         self._flow = None
@@ -436,19 +471,24 @@ class DoulistPage(QWidget):
         if lists:
             info = CaptionLabel(
                 f'{title} · 共 {len(lists)} 个（我创建 {created} / 我关注 {followed}）'
-                f' · {_count_text(self._selected_type, total_read, total_items)}',
+                f' · {_count_text(self._selected_type, total_read, total_items)}'
+                ' · 拖拽卡片可调整顺序',
                 self.outer_container,
             )
             info.setTextColor('#5f6b7a', '#8d95a5')
+            info.setContentsMargins(12, 0, 12, 0)
             self.outer_layout.addWidget(info)
             grid = QWidget(self.outer_container)
             grid.setStyleSheet('background:transparent;')
             flow = FlowLayout(grid, needAni=False, isTight=False)
-            flow.setContentsMargins(0, 0, 0, 0)
+            flow.setContentsMargins(12, 4, 12, 4)
             flow.setHorizontalSpacing(14)
             flow.setVerticalSpacing(14)
             self._flow = flow
             self._card_parent = grid
+            self._flow_drag = DragReorderController(
+                grid, flow, self._on_doulists_reordered, self,
+                scroll_area=self.outer_scroll, mode='flow')
             # 一次性建完几十张卡会卡住 300ms 以上，这里排队分批建，界面先出来再补卡片。
             self._card_items = {int(row['id']): self.db.doulist_items(int(row['id']))
                                 for row in lists}
@@ -478,7 +518,6 @@ class DoulistPage(QWidget):
             items = self._card_items.get(int(doulist['id']), [])
             card = DoulistListCard(doulist, items, self._card_parent)
             card.open_requested.connect(self.show_detail)
-            card.move_requested.connect(self.move_doulist)
             card.delete_requested.connect(self.delete_doulist)
             self._flow.addWidget(card)
             self._cards.append(card)
@@ -486,6 +525,38 @@ class DoulistPage(QWidget):
         if self._card_queue:
             QTimer.singleShot(
                 0, lambda: self._card_generation == generation and self._pump_cards())
+        else:
+            drag = getattr(self, '_flow_drag', None)
+            if drag is not None:
+                drag.set_rows([(card, int(card.doulist['id'])) for card in self._cards])
+
+    def _on_doulists_reordered(self, keys) -> None:
+        self.db.reorder_doulists(keys, (self._selected_type, 'mixed'))
+        cards = {int(card.doulist['id']): card for card in self._cards}
+        ordered = [cards[key] for key in keys if key in cards]
+        if not ordered or self._flow is None:
+            return
+        parent = self._flow.parentWidget()
+        if parent is not None:
+            parent.setUpdatesEnabled(False)
+        try:
+            for card in self._cards:
+                self._flow.removeWidget(card)
+            for card in ordered:
+                self._flow.addWidget(card)
+            self._cards = ordered
+            order = {key: index for index, key in enumerate(keys)}
+            positions = {id(row): index for index, row in enumerate(self._lists)}
+            self._lists.sort(
+                key=lambda row: order.get(int(row['id']), positions[id(row)]))
+            self._flow.invalidate()
+            self._flow.setGeometry(self._flow.geometry())
+            self._flow_drag.set_rows(
+                [(card, int(card.doulist['id'])) for card in ordered])
+        finally:
+            if parent is not None:
+                parent.setUpdatesEnabled(True)
+                parent.update()
 
     def refresh(self) -> None:
         self._dirty = False
@@ -521,11 +592,13 @@ class DoulistPage(QWidget):
         read = min(total, int(doulist['read_count'] or 0))
         self.detail_meta.setText(
             f'{relation} · {media} · {_count_text(doulist["media_type"], read, total)}'
+            ' · 拖拽条目可调整顺序'
         )
         self.detail_progress.setRange(0, max(1, total))
         self.detail_progress.setValue(read)
         self.detail_progress.setVisible(total > 0)
         items = self.db.doulist_items(int(doulist_id))
+        self._drag.clear()
         self._clear_layout(self.detail_layout)
         self._detail_rows = {}
         if not items:
@@ -533,6 +606,7 @@ class DoulistPage(QWidget):
             empty.setAlignment(Qt.AlignCenter)
             empty.setStyleSheet('color:#8d95a5; padding:60px 0;')
             self.detail_layout.addWidget(empty)
+            self._drag.clear()
         else:
             word_counts = self.db.word_count_map('book', include_items=True)
             movie_intros = self.db.intro_map('movie')
@@ -540,13 +614,13 @@ class DoulistPage(QWidget):
             book_record_intros = self.db.intro_map('book')
             existing = {(r['media_type'], str(r['subject_id']))
                         for r in self.db.list_all_records()}
+            drag_rows = []
             for item in items:
                 record_intros = (movie_record_intros if item['media_type'] == 'movie'
                                  else book_record_intros)
                 row = DoulistDetailRow(
                     item, word_counts, movie_intros, self.detail_container,
                     record_intros=record_intros)
-                row.move_requested.connect(self.move_doulist_item)
                 row.edit_requested.connect(self.edit_item_meta)
                 row.open_requested.connect(self.open_item)
                 row.plan_requested.connect(self.add_item_to_plan)
@@ -556,9 +630,26 @@ class DoulistPage(QWidget):
                     row.setToolTip('点击查看条目详情')
                 self.detail_layout.addWidget(row)
                 self._detail_rows[int(item['id'])] = row
+                drag_rows.append((row, int(item['id'])))
+            self._drag.set_rows(drag_rows)
         self.detail_layout.addStretch(1)
         self.detail_scroll.verticalScrollBar().setValue(scroll_value)
         self.stack.setCurrentWidget(self.detail_page)
+
+    def _on_items_reordered(self, keys) -> None:
+        self.db.reorder_doulist_items(keys)
+        mapping = {key: widget for widget, key in self._drag.rows}
+        ordered = [(mapping[key], key) for key in keys if key in mapping]
+        if not ordered:
+            return
+        self.detail_container.setUpdatesEnabled(False)
+        try:
+            for index, (widget, _key) in enumerate(ordered):
+                self.detail_layout.insertWidget(index, widget)
+            self._drag.set_rows(ordered)
+        finally:
+            self.detail_container.setUpdatesEnabled(True)
+            self.detail_container.update()
 
     def open_item(self, item) -> None:
         record = self.db.find_record_any(item['media_type'], str(item['subject_id']))
@@ -622,32 +713,6 @@ class DoulistPage(QWidget):
             self.show_detail(int(self._current_doulist['id']), keep_scroll=True)
         self.record_changed.emit(media_type)
 
-    def move_doulist(self, doulist_id: int, offset: int) -> None:
-        if not self.db.move_doulist(
-            doulist_id, offset, (self._selected_type, 'mixed')
-        ):
-            return
-        self._lists = self.db.list_doulists()
-        if self._flow is None or not self._cards:
-            return
-        cards = {int(card.doulist['id']): card for card in self._cards}
-        lists = [row for row in self._lists
-                 if row['media_type'] == self._selected_type
-                 or row['media_type'] not in ('movie', 'book')]
-        for card in self._cards:
-            self._flow.removeWidget(card)
-        ordered = []
-        for doulist in lists:
-            card = cards.get(int(doulist['id']))
-            if card is not None:
-                self._flow.addWidget(card)
-                ordered.append(card)
-        self._cards = ordered
-        self._flow.invalidate()
-        self._flow.setGeometry(self._flow.geometry())
-        if self._flow.parentWidget() is not None:
-            self._flow.parentWidget().update()
-
     def delete_doulist(self, doulist_id=None) -> None:
         if doulist_id is None and self._current_doulist:
             doulist_id = int(self._current_doulist['id'])
@@ -672,23 +737,9 @@ class DoulistPage(QWidget):
         InfoBar.success('已移到回收站', f'「{doulist["title"]}」已移到回收站。',
                         parent=self, position=InfoBarPosition.TOP)
 
-    def move_doulist_item(self, item_id: int, offset: int) -> None:
-        if not self.db.move_doulist_item(item_id, offset):
-            return
-        if not self._current_doulist:
-            return
-        items = self.db.doulist_items(int(self._current_doulist['id']))
-        order = [int(item['id']) for item in items]
-        if not order or any(value not in self._detail_rows for value in order):
-            self.show_detail(int(self._current_doulist['id']), keep_scroll=True)
-            return
-        for row in self._detail_rows.values():
-            self.detail_layout.removeWidget(row)
-        for index, value in enumerate(order):
-            self.detail_layout.insertWidget(index, self._detail_rows[value])
-        self.detail_layout.invalidate()
-        self.detail_layout.activate()
-        self.detail_container.update()
+    def _on_back_clicked(self) -> None:
+        self.show_outer()
+        self.refresh()
 
     def show_outer(self) -> None:
         self.stack.setCurrentWidget(self.outer_page)

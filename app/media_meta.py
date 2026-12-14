@@ -133,6 +133,79 @@ def load_book_meta() -> dict:
         return json.load(f)
 
 
+def apply_top250_ratings(db) -> int:
+    """用 Top250 榜单缓存离线补豆瓣评分（不联网、无风控风险）。"""
+    from app.top250 import rating_of
+
+    filled = 0
+    for media_type, subject_id in db.subjects_missing_community_rating():
+        score = rating_of(media_type, subject_id)
+        if score > 0:
+            set_community_rating(media_type, subject_id, score, db=db)
+            filled += 1
+    return filled
+
+
+def community_rating(media_type: str, subject_id) -> float:
+    """豆瓣条目评分（0-10 分制），未抓到时返回 0。"""
+    meta = (load_book_meta() if media_type == 'book' else load_movie_meta())
+    entry = meta.get(str(subject_id), {})
+    try:
+        return float(entry.get('rating') or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def set_community_rating(media_type: str, subject_id, rating: float, db=None,
+                         updated_at: str = '') -> None:
+    value = round(float(rating or 0), 1)
+    if value <= 0:
+        return
+    path = BOOK_META_CACHE if media_type == 'book' else MOVIE_META_CACHE
+    cache = _read_json(path)
+    entry = cache.setdefault(str(subject_id), {})
+    stamp = updated_at or _now_iso()
+    entry['rating'] = value
+    entry['rating_updated_at'] = stamp
+    _write_json(path, cache)
+    if media_type == 'book':
+        load_book_meta.cache_clear()
+    else:
+        load_movie_meta.cache_clear()
+    if db is not None:
+        db.set_community_rating(media_type, str(subject_id), value, updated_at=stamp)
+
+
+def sync_community_ratings(db, force: bool = False) -> None:
+    """数据库 → 本机缓存：评分随快照同步，恢复后先刷新缓存。"""
+    for media_type, path, cache_clear in (
+        ('book', BOOK_META_CACHE, load_book_meta.cache_clear),
+        ('movie', MOVIE_META_CACHE, load_movie_meta.cache_clear),
+    ):
+        try:
+            entries = db.community_rating_entries(media_type)
+        except Exception:
+            continue
+        if not entries:
+            continue
+        cache = _read_json(path)
+        changed = False
+        for entry in entries:
+            item = cache.setdefault(str(entry['subject_id']), {})
+            if not force and not is_newer_or_unknown(entry.get('updated_at'),
+                                                     item.get('rating_updated_at')):
+                continue
+            if float(item.get('rating') or 0) == float(entry['rating']):
+                item['rating_updated_at'] = entry.get('updated_at') or ''
+                continue
+            item['rating'] = float(entry['rating'])
+            item['rating_updated_at'] = entry.get('updated_at') or ''
+            changed = True
+        if changed:
+            _write_json(path, cache)
+        cache_clear()
+
+
 def book_pages(subject_id) -> Optional[int]:
     meta = load_book_meta().get(str(subject_id), {})
     return parse_pages(meta.get('pages'))
@@ -172,7 +245,7 @@ def _cached_page_entries() -> list[dict]:
     return entries
 
 
-def sync_book_pages(db, import_local: bool = False) -> None:
+def sync_book_pages(db, import_local: bool = False, force: bool = False) -> None:
     """数据库是页数的持久来源，本机缓存只作为读取加速。
 
     import_local=True 时先把本机缓存里的历史页数补进数据库，只在用户显式
@@ -185,7 +258,8 @@ def sync_book_pages(db, import_local: bool = False) -> None:
     changed = False
     for entry in db.book_page_entries():
         item = cache.setdefault(entry['subject_id'], {})
-        if not is_newer_or_unknown(entry.get('updated_at'), item.get('updated_at')):
+        if not force and not is_newer_or_unknown(entry.get('updated_at'),
+                                                 item.get('updated_at')):
             continue
         values = [str(entry['pages'])] if entry['pages'] else []
         if item.get('pages') != values:
@@ -238,7 +312,7 @@ def set_movie_duration(subject_id, minutes: Optional[int], db=None,
                               updated_at=stamp)
 
 
-def sync_movie_durations(db) -> None:
+def sync_movie_durations(db, force: bool = False) -> None:
     """数据库是时长的持久来源，恢复快照后用它补齐本机缓存。"""
     cache = _read_json(MOVIE_META_CACHE)
     changed = False
@@ -248,7 +322,8 @@ def sync_movie_durations(db) -> None:
         if not minutes:
             continue
         item = cache.setdefault(subject_id, {})
-        if not is_newer_or_unknown(entry.get('updated_at'), item.get('updated_at')):
+        if not force and not is_newer_or_unknown(entry.get('updated_at'),
+                                                 item.get('updated_at')):
             continue
         if entry['duration_manual']:
             if item.get('duration_manual') != minutes:
@@ -358,6 +433,12 @@ def _fetch_movie_mobile(session: requests.Session, subject_id: str) -> Optional[
     return {'intro': '', 'durations': [f'{match.group(1)}分钟'], 'pubdate': []}
 
 
+def has_subject_meta(media_type: str, subject_id) -> bool:
+    """条目是否已补全过元信息（包含“已检查但豆瓣确无页数/时长”的条目）。"""
+    cache = load_book_meta() if media_type == 'book' else load_movie_meta()
+    return _meta_is_complete(media_type, cache.get(str(subject_id)))
+
+
 def _meta_is_complete(media_type: str, entry: Optional[dict]) -> bool:
     if not entry:
         return False
@@ -372,7 +453,8 @@ def _meta_is_complete(media_type: str, entry: Optional[dict]) -> bool:
 
 def ensure_subject_meta(media_type: str, subjects,
                         progress: Optional[Callable[[str, int, int], None]] = None,
-                        delay: float = 0.4, db=None) -> dict:
+                        delay: float = 0.4, db=None, force: bool = False,
+                        should_stop=None) -> dict:
     import requests
 
     if media_type not in ('book', 'movie'):
@@ -390,7 +472,7 @@ def ensure_subject_meta(media_type: str, subjects,
     seeded = 0
     missing = []
     for subject_id, subject in unique.items():
-        if _meta_is_complete(media_type, cache.get(subject_id)):
+        if not force and _meta_is_complete(media_type, cache.get(subject_id)):
             continue
         if media_type == 'movie':
             minutes = parse_duration(subject.get('intro') or '')
@@ -421,6 +503,8 @@ def ensure_subject_meta(media_type: str, subjects,
     batch_size = 25
     batch_pause = 3.0
     for index, (subject_id, subject) in enumerate(missing, 1):
+        if should_stop is not None and should_stop():
+            break
         title = subject.get('title') or subject_id
         if progress:
             progress(f'补全信息：{title}', index, len(missing))
@@ -462,6 +546,12 @@ def ensure_subject_meta(media_type: str, subjects,
         current_delay = max(base_delay, current_delay * 0.95)
         previous = cache.get(subject_id) or {}
         fetched_at = _now_iso()
+        raw_rating = data.get('rating')
+        score = raw_rating.get('value') if isinstance(raw_rating, dict) else raw_rating
+        try:
+            community_score = round(float(score or 0), 1)
+        except (TypeError, ValueError):
+            community_score = 0.0
         if media_type == 'book':
             entry = {
                 'intro': data.get('intro') or '',
@@ -474,12 +564,21 @@ def ensure_subject_meta(media_type: str, subjects,
                 entry['pages'] = previous.get('pages') or []
                 entry['pages_manual'] = True
             entry['updated_at'] = fetched_at
+            if community_score > 0:
+                entry['rating'] = community_score
+                entry['rating_updated_at'] = fetched_at
             cache[subject_id] = entry
             if db is not None:
                 # 页数固化进数据库，随快照同步到其他设备，无需再次补全。
                 db.set_book_pages(subject_id, parse_pages(entry['pages']),
                                   manual=bool(entry.get('pages_manual')),
                                   updated_at=fetched_at)
+                if community_score > 0:
+                    db.set_community_rating('book', subject_id, community_score,
+                                             updated_at=fetched_at)
+                if entry['intro'].strip():
+                    db.set_record_summary('book', subject_id, entry['intro'].strip())
+                    db.set_item_summary('book', subject_id, entry['intro'].strip())
         else:
             entry = {
                 'intro': data.get('intro') or '',
@@ -490,12 +589,21 @@ def ensure_subject_meta(media_type: str, subjects,
             if previous.get('duration_manual'):
                 entry['duration_manual'] = previous['duration_manual']
             entry['updated_at'] = fetched_at
+            if community_score > 0:
+                entry['rating'] = community_score
+                entry['rating_updated_at'] = fetched_at
             cache[subject_id] = entry
             if db is not None:
                 minutes = parse_duration(' '.join(entry.get('durations') or []))
                 if minutes:
                     db.set_movie_duration(subject_id, minutes, manual=False,
                                           updated_at=fetched_at)
+                if community_score > 0:
+                    db.set_community_rating('movie', subject_id, community_score,
+                                             updated_at=fetched_at)
+                if entry['intro'].strip():
+                    db.set_record_summary('movie', subject_id, entry['intro'].strip())
+                    db.set_item_summary('movie', subject_id, entry['intro'].strip())
         if fetched % 10 == 0:
             _write_json(cache_path, cache)
         if fetched % batch_size == 0:

@@ -1680,7 +1680,6 @@ class KindlePage(QWidget):
         if description:
             shown_desc = description[:96] + '…' if len(description) > 96 else description
             self.detail_desc.setText(shown_desc)
-            self.detail_desc.setToolTip(description)
             self.detail_desc.setVisible(True)
         else:
             self.detail_desc.setVisible(False)

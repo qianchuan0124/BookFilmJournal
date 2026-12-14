@@ -17,7 +17,7 @@ from qfluentwidgets import (
     IndicatorMenuItemDelegate, LineEdit, MenuAnimationType, RoundMenu,
     IndeterminateProgressRing, MessageBoxBase, ProgressBar, PushButton,
     StrongBodyLabel, SubtitleLabel,
-    TextEdit, CalendarPicker, qconfig, isDarkTheme,
+    TextEdit, CalendarPicker, qconfig, isDarkTheme, setCustomStyleSheet,
 )
 from qfluentwidgets.components.widgets.combo_box import ComboBoxMenu
 from qfluentwidgets.common.font import getFont
@@ -30,13 +30,16 @@ from app.config import (
     WISH_LABELS,
 )
 from app.db import Database
+from app.top250 import rank_of
+from app.ui.formatting import display_title
 from app.douban import (
     extract_user_id_from_cookie, fetch_cover, fetch_subject_detail, sync_to_db,
 )
 from app.cover_sync import is_custom_cover
 from app.media_meta import (
-    book_pages, manual_movie_duration, movie_duration, movie_stats_text,
-    parse_duration, release_text, set_book_pages, set_movie_duration,
+    book_pages, community_rating, manual_movie_duration, movie_duration,
+    movie_stats_text, parse_duration, release_text, set_book_pages,
+    set_movie_duration,
 )
 from app.words import format_word_count
 from app.book_notes import count_book_notes
@@ -172,7 +175,7 @@ class EditRecordDialog(MessageBoxBase):
         self.cancelButton.setText('取消')
 
         self.viewLayout.addWidget(SubtitleLabel('编辑记录', self))
-        self.title_label = BodyLabel(record['title'], self)
+        self.title_label = BodyLabel(display_title(record['title']), self)
         self.title_label.setWordWrap(True)
         self.viewLayout.addWidget(self.title_label)
         self.viewLayout.addWidget(CaptionLabel(
@@ -318,7 +321,14 @@ class EditRecordDialog(MessageBoxBase):
 
         self.viewLayout.addWidget(BodyLabel('短评', self))
         self.comment_edit = TextEdit(self)
-        self.comment_edit.setPlaceholderText('写点短评…')
+        summary = ''
+        if not (record['comment'] or '').strip():
+            try:
+                summary = (record['summary'] or '').strip()
+            except (IndexError, KeyError):
+                summary = ''
+        self.comment_edit.setPlaceholderText(
+            f'暂无短评，以下为豆瓣简介：\n{summary}' if summary else '写点短评…')
         self.comment_edit.setPlainText(record['comment'] or '')
         self.comment_edit.setFixedHeight(96)
         input_style(self.comment_edit, 'TextEdit')
@@ -370,7 +380,7 @@ class EditRecordDialog(MessageBoxBase):
             )
             return
         self.record = self.db.get_record(int(self.record['id']))
-        self.title_label.setText((self.record['title'] if self.record else '') or '')
+        self.title_label.setText(display_title(self.record['title']) if self.record else '')
         self.source_edit.setText((self.record['url'] if self.record else '') or '')
         InfoBar.success('已更换来源', f"豆瓣来源已更新为「{detail.get('title') or ''}」。",
                         parent=self, position=InfoBarPosition.TOP)
@@ -667,7 +677,7 @@ class RecordDetailDialog(MessageBoxBase):
         self.cancelButton.setText('关闭')
         self.viewLayout.setSpacing(12)
 
-        self.title_label = SubtitleLabel(record['title'], self)
+        self.title_label = SubtitleLabel(display_title(record['title']), self)
         self.title_label.setWordWrap(True)
         self.viewLayout.addWidget(self.title_label)
         self.subtitle_label = CaptionLabel('', self)
@@ -710,7 +720,8 @@ class RecordDetailDialog(MessageBoxBase):
         right = QVBoxLayout(right_widget)
         right.setContentsMargins(0, 0, 0, 0)
         right.setSpacing(8)
-        right.addWidget(StrongBodyLabel('感想', right_widget))
+        self.comment_title = StrongBodyLabel('感想', right_widget)
+        right.addWidget(self.comment_title)
         self.comment_scroll = QScrollArea(right_widget)
         self.comment_scroll.setWidgetResizable(True)
         self.comment_scroll.setFrameShape(QFrame.NoFrame)
@@ -789,7 +800,7 @@ class RecordDetailDialog(MessageBoxBase):
         done_text = READ_LABELS.get(media_type, ('已读', '未读'))[0 if is_done else 1]
         if not is_done:
             done_text = WISH_LABELS.get(media_type, done_text)
-        self.title_label.setText(record['title'] or '')
+        self.title_label.setText(display_title(record['title']))
         subtitle = f"{MEDIA_LABELS.get(media_type, '')} · {done_text}"
         if is_custom_cover(media_type, record['subject_id'], record['cover_path'] or ''):
             subtitle += ' · 自定义封面（随云同步）'
@@ -799,16 +810,12 @@ class RecordDetailDialog(MessageBoxBase):
         self._refresh_resources()
         local_book_id = 0
         if media_type == 'book':
-            for book in self.db.list_local_books(limit=10000):
-                if int(book['record_id'] or 0) == int(record['id']):
-                    local_book_id = int(book['id'])
-                    break
+            local_book = self.db.get_local_book_by_record_id(int(record['id']))
+            if local_book is not None:
+                local_book_id = int(local_book['id'])
         note_count = count_book_notes(self.db, local_book_id, str(record['title'] or '')) if media_type == 'book' else 0
         self.notes_button.setVisible(media_type == 'book')
-        self.notes_button.setText('笔记')
-        self.notes_button.setToolTip(
-            f'查看本书的 {note_count} 条笔记' if note_count else '查看本书笔记'
-        )
+        self._sync_notes_button(note_count)
         while self.info_layout.count():
             item = self.info_layout.takeAt(0)
             widget = item.widget()
@@ -820,6 +827,10 @@ class RecordDetailDialog(MessageBoxBase):
         lines = [
             f"我的评分：{'★' * rating}{'☆' * (5 - rating)}" if rating else '我的评分：未评分',
         ]
+        if rating <= 0:
+            douban_score = community_rating(media_type, record['subject_id'])
+            if douban_score > 0:
+                lines.append(f'豆瓣评分：{douban_score:.1f}')
         if media_type == 'movie':
             release = release_text(
                 self.db.subject_release_date('movie', record['subject_id']),
@@ -831,6 +842,9 @@ class RecordDetailDialog(MessageBoxBase):
         date_label = ('观看' if is_done else '想看') if media_type == 'movie' \
             else ('阅读' if is_done else '想读')
         lines.append(f'{date_label}：{date}')
+        top_rank = rank_of(media_type, record['subject_id'])
+        if top_rank:
+            lines.append(f'豆瓣 Top250：第 {top_rank} 名')
         if media_type == 'book':
             pages_value = book_pages(record['subject_id'])
             words_value = format_word_count(int(record['word_count'] or 0))
@@ -845,6 +859,17 @@ class RecordDetailDialog(MessageBoxBase):
             self.info_layout.addWidget(label)
 
         comment = (record['comment'] or '').strip()
+        summary = ''
+        try:
+            summary = (record['summary'] or '').strip()
+        except (IndexError, KeyError):
+            summary = ''
+        if not comment and summary:
+            # 没有写短评时整块换成「简介」，直接展示豆瓣简介正文。
+            comment = summary
+            self.comment_title.setText('简介')
+        else:
+            self.comment_title.setText('感想')
         self.comment_label.setText(comment)
         self.comment_scroll.setVisible(bool(comment))
         self.empty_box.setVisible(not comment)
@@ -859,12 +884,34 @@ class RecordDetailDialog(MessageBoxBase):
             self._refresh_resources()
 
 
+    def _sync_notes_button(self, note_count: int) -> None:
+        self.notes_button.setText('笔记')
+        if note_count > 0:
+            self.notes_button.setIcon(FluentIcon.DICTIONARY)
+            self.notes_button.setToolTip(f'查看本书的 {note_count} 条笔记')
+            setCustomStyleSheet(
+                self.notes_button,
+                'PushButton{background:rgba(201,138,34,0.14); color:#8a5a0d;'
+                ' border:1px solid rgba(166,111,20,0.48); border-radius:7px; font-weight:600;}'
+                'PushButton:hover{background:rgba(201,138,34,0.22);}',
+                'PushButton{background:rgba(229,180,95,0.18); color:#f5d28e;'
+                ' border:1px solid rgba(229,180,95,0.50); border-radius:7px; font-weight:600;}'
+                'PushButton:hover{background:rgba(229,180,95,0.26);}',
+            )
+        else:
+            self.notes_button.setIcon(FluentIcon.DICTIONARY_ADD)
+            self.notes_button.setToolTip('暂无笔记，点击可导入或查看')
+            setCustomStyleSheet(
+                self.notes_button,
+                'PushButton{color:#8c8478;}',
+                'PushButton{color:#7f8899;}',
+            )
+
     def _open_book_notes(self) -> None:
         local_book_id = 0
-        for book in self.db.list_local_books(limit=10000):
-            if int(book['record_id'] or 0) == int(self.record['id']):
-                local_book_id = int(book['id'])
-                break
+        local_book = self.db.get_local_book_by_record_id(int(self.record['id']))
+        if local_book is not None:
+            local_book_id = int(local_book['id'])
         dialog = BookNotesDialog(
             self.db, local_book_id=local_book_id,
             title=str(self.record['title'] or ''), parent=self,
@@ -876,10 +923,7 @@ class RecordDetailDialog(MessageBoxBase):
         note_count = count_book_notes(
             self.db, local_book_id, str(self.record['title'] or ''),
         )
-        self.notes_button.setText('笔记')
-        self.notes_button.setToolTip(
-            f'查看本书的 {note_count} 条笔记' if note_count else '查看本书笔记'
-        )
+        self._sync_notes_button(note_count)
 
     def _change_cover(self) -> None:
         dialog = CoverChangeDialog(self.db, self.record, self)
@@ -935,7 +979,7 @@ class ItemDetailDialog(MessageBoxBase):
         if status != 'done':
             done_text = WISH_LABELS.get(media_type, done_text)
 
-        title = SubtitleLabel(self.data.get('title') or '', self)
+        title = SubtitleLabel(display_title(self.data.get('title') or ''), self)
         title.setWordWrap(True)
         self.viewLayout.addWidget(title)
         subtitle_text = f"{MEDIA_LABELS.get(media_type, '')} · {done_text}"
@@ -985,8 +1029,11 @@ class ItemDetailDialog(MessageBoxBase):
         self.intro_label.setWordWrap(True)
         self.intro_label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.intro_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.intro_label.setText(
-            (self.data.get('intro') or '').strip() or '豆瓣上暂无简介。')
+        # 豆列/计划条目的 intro 是「上映日期/演员」这类元信息，剧情简介在 summary；
+        # 列表里显示的也是 summary，这里保持同一段文本，避免外外/详情不一致。
+        intro_text = (self.data.get('summary') or '').strip() \
+            or (self.data.get('intro') or '').strip()
+        self.intro_label.setText(intro_text or '豆瓣上暂无简介。')
         holder_layout.addWidget(self.intro_label)
         holder_layout.addStretch(1)
         self.intro_scroll.setWidget(holder)

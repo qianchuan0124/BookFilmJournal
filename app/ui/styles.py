@@ -1,6 +1,30 @@
 from qfluentwidgets import isDarkTheme, setCustomStyleSheet
 
 
+def connect_theme_weak(widget, method_name: str = '_apply_theme') -> None:
+    """弱引用连接主题切换信号，避免销毁后的卡片/行被全局 qconfig 长期持有或报错。"""
+    import weakref
+    from qfluentwidgets import qconfig
+
+    ref = weakref.ref(widget)
+
+    def _on_theme(*_):
+        obj = ref()
+        if obj is None:
+            try:
+                qconfig.themeChanged.disconnect(_on_theme)
+            except (RuntimeError, TypeError):
+                pass
+            return
+        try:
+            getattr(obj, method_name)()
+        except RuntimeError:
+            pass
+
+    widget._theme_weak_slot = _on_theme
+    qconfig.themeChanged.connect(_on_theme)
+
+
 def surface_style(name: str, radius: int) -> str:
     """卡片/行容器样式：暗色用极淡白色，亮色用暖纸白卡 + 细边框区分层次"""
     if isDarkTheme():
@@ -123,6 +147,24 @@ def install_flat_buttons() -> None:
         return original_exec(self, *args, **kwargs)
 
     MessageBoxBase.exec = exec_patched
+
+    from qfluentwidgets import InfoBar
+    if not getattr(InfoBar, '_shuying_styled', False):
+        from PySide6.QtGui import QColor
+
+        orig_infobar_init = InfoBar.__init__
+
+        def infobar_patched(self, *args, **kwargs):
+            orig_infobar_init(self, *args, **kwargs)
+            self.setCustomBackgroundColor(QColor('#fdfcf9'), QColor('#26282e'))
+            setCustomStyleSheet(
+                self,
+                'InfoBar{border:1px solid rgba(28,25,23,0.12); border-radius:12px;}',
+                'InfoBar{border:1px solid rgba(255,255,255,0.12); border-radius:12px;}',
+            )
+
+        InfoBar.__init__ = infobar_patched
+        InfoBar._shuying_styled = True
 
 
 def input_style(widget, selector: str = 'LineEdit') -> None:

@@ -1,4 +1,6 @@
-from PySide6.QtCore import QEasingCurve, QPointF, QRectF, QTimer, QVariantAnimation, Qt
+from PySide6.QtCore import (
+    QEasingCurve, QPointF, QRectF, QThread, QTimer, QVariantAnimation, Qt,
+)
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -10,7 +12,8 @@ from qfluentwidgets import (
 from app.cloud_sync import auto_backup, auto_restore
 from app.config import APP_VERSION_TEXT, is_debug_build
 from app.db import Database
-from app.media_meta import seed_from_doulist_items
+from app.top250 import refresh_top250
+from app.media_meta import seed_from_doulist_items, sync_community_ratings
 from app.ui.records_page import RecordsPage
 from app.ui.doulist_page import DoulistPage
 from app.ui.report_page import ReportPage
@@ -118,6 +121,16 @@ class _ThemeRippleOverlay(QWidget):
         painter.end()
 
 
+class _Top250RefreshThread(QThread):
+    """后台刷新豆瓣 Top250 榜单缓存，失败静默（下次启动再试）。"""
+
+    def run(self) -> None:
+        try:
+            refresh_top250(should_stop=self.isInterruptionRequested)
+        except Exception:
+            pass
+
+
 class MainWindow(FluentWindow):
     def __init__(self, db: Database = None):
         super().__init__()
@@ -131,6 +144,8 @@ class MainWindow(FluentWindow):
         self.db.fill_item_covers_from_records()
         # 豆列条目自带的时长/页数先补进本机元数据，避免重复联网补全。
         seed_from_doulist_items(self.db)
+        # 豆瓣评分随快照同步，启动时先把库里的值刷到本机缓存。
+        sync_community_ratings(self.db)
         self.setWindowTitle('书影记录')
         # 亮色模式采用温润纸感底色（#f3efe6），暗色模式保持原有深炭底色
         self.setCustomBackgroundColor('#f3efe6', '#202020')
@@ -194,6 +209,14 @@ class MainWindow(FluentWindow):
         self.move(screen.center() - self.rect().center())
         # 启动后稍等界面就绪，再尝试自动同步云端最新快照。
         QTimer.singleShot(1800, self._run_auto_sync)
+        # 启动后先刷新一次 Top250 榜单（命中缓存会直接跳过），完成后再串行触发缺失信息补全，
+        # 避免启动时两条后台线程同时请求豆瓣接口引发限流。
+        QTimer.singleShot(2500, self._refresh_top250)
+        # 豆瓣风控会持续一段时间：每 30 分钟在后台轻量重试一次未补齐的信息。
+        self._backfill_retry_timer = QTimer(self)
+        self._backfill_retry_timer.setInterval(30 * 60 * 1000)
+        self._backfill_retry_timer.timeout.connect(self._backfill_after_sync)
+        self._backfill_retry_timer.start()
         # Debug 环境启动时不自动探测探索空间，避免开发期间每次启动都发网络请求；
         # 仍可在「探索空间」页手动点「检查连通性」。
         if not is_debug_build():
@@ -265,7 +288,8 @@ class MainWindow(FluentWindow):
         elif name == 'recycle_page':
             page.changed.connect(self._on_recycle_changed)
 
-    def _open_page(self, name: str):
+    def _ensure_page(self, name: str):
+        """按需创建页面但不切换过去（后台刷新/补全用）。"""
         page = self._pages.get(name)
         if page is None:
             page = _PAGE_FACTORIES[name](self)
@@ -277,6 +301,10 @@ class MainWindow(FluentWindow):
                 placeholder.deleteLater()
             self.stackedWidget.addWidget(page)
             self._register_page(name, page)
+        return page
+
+    def _open_page(self, name: str):
+        page = self._ensure_page(name)
         self.switchTo(page)
         return page
 
@@ -372,17 +400,66 @@ class MainWindow(FluentWindow):
         QTimer.singleShot(0, self._show_open_conflicts)
 
     def closeEvent(self, event) -> None:
+        # 后台补全/榜单线程可能正在跑：先请求停止并等待，避免 QThread 运行中被销毁。
+        data_page = self._pages.get('data_page')
+        if data_page is not None:
+            try:
+                data_page.stop_backfill()
+            except Exception:
+                pass
+        thread = getattr(self, '_top250_thread', None)
+        if thread is not None and thread.isRunning():
+            thread.requestInterruption()
+            if not thread.wait(8000):
+                thread.terminate()
+                thread.wait(1500)
         # 退出前落一次自动备份，避免刚改完就退出导致云端落后。
         if self.db.get_setting('cloud_sync_auto_backup') == '1':
             self._auto_backup_timer.stop()
-            auto_backup(self.db)
+            try:
+                auto_backup(self.db)
+            except Exception:
+                # 退出阶段备份失败不能挡住关闭窗口。
+                pass
         super().closeEvent(event)
 
     def _on_synced(self, result: dict) -> None:
         self._schedule_auto_backup(delay=5000)
+        # 豆瓣收藏接口不带条目评分：同步后后台补一轮评分（顺带补页数/时长/封面）。
+        QTimer.singleShot(800, self._backfill_after_sync)
         self.mark_pages_dirty(
             'movie_page', 'book_page', 'kindle_page', 'doulist_page', 'plan_page', 'data_page', 'report_page',
         )
+
+    def _refresh_top250(self) -> None:
+        if getattr(self, '_top250_thread', None) is not None and self._top250_thread.isRunning():
+            return
+        self._top250_thread = _Top250RefreshThread(self)
+        self._top250_thread.finished.connect(self._on_top250_refreshed)
+        self._top250_thread.start()
+
+    def _on_top250_refreshed(self) -> None:
+        filled = 0
+        try:
+            from app.media_meta import apply_top250_ratings
+            filled = apply_top250_ratings(self.db)
+        except Exception:
+            filled = 0
+        self.mark_pages_dirty('movie_page', 'book_page', 'doulist_page', 'plan_page',
+                              'data_page')
+        # 榜单评分回填完后，再启动一轮静默补全，剩余未覆盖条目才需要联网。
+        QTimer.singleShot(600, self._backfill_after_sync)
+
+    def _backfill_after_sync(self) -> None:
+        try:
+            from app.ui.data_page import missing_metadata_counts
+            if not any(missing_metadata_counts(self.db)):
+                return
+            page = self._ensure_page('data_page')
+            page.auto_backfill()
+        except Exception:
+            # 补全失败不影响同步结果，用户仍可在设置页手动触发。
+            pass
 
     def _on_records_changed(self, media_type: str = '') -> None:
         self._schedule_auto_backup()

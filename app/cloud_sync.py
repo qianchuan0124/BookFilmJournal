@@ -24,7 +24,8 @@ from app.config import APP_VERSION, COVERS_DIR, DB_PATH, ROOT
 from app.cover_sync import is_custom_cover, read_cover_base64, save_cover_base64
 from app.media_meta import (
     import_movie_durations, movie_duration, parse_duration, persist_movie_durations,
-    seed_from_doulist_items, sync_book_pages, sync_movie_durations,
+    seed_from_doulist_items, sync_book_pages, sync_community_ratings,
+    sync_movie_durations,
 )
 
 SYNC_SUBDIR = '书影记录'
@@ -79,6 +80,11 @@ LOCAL_SETTING_KEYS = (
     'kindle_smtp_password_dpapi',
     'apple_annotations_path',
     'apple_library_path',
+    # 豆瓣补全的「已知抓不到」名单：只对本机 IP/缓存有意义，别同步到其他设备。
+    'summary_skip_ids',
+    'rating_skip_ids',
+    'cover_skip_ids',
+    'backfill_fail_counts',
 )
 # 恢复时会用本机值覆盖回去：这些一旦丢了两端都不好恢复，或纯属本机偏好。
 PRESERVE_ON_RESTORE = (
@@ -89,6 +95,7 @@ PRESERVE_ON_RESTORE = (
     'kindle_smtp_sender', 'kindle_smtp_receiver', 'kindle_smtp_ssl',
     'kindle_smtp_password_dpapi',
     'apple_annotations_path', 'apple_library_path',
+    'summary_skip_ids', 'rating_skip_ids', 'cover_skip_ids', 'backfill_fail_counts',
 )
 
 SETTING_DIR = 'cloud_sync_dir'
@@ -1504,6 +1511,83 @@ def _restore_local_only_tables(db, backup_path: Path) -> None:
         source.close()
 
 
+def _capture_intro_rating(db) -> dict:
+    """恢复前抓一份本机简介/豆瓣评分，供 iOS 空快照回填时使用（协议 v1.7+）。"""
+    data = {'records': {}, 'doulist_items': {}, 'plan_items': {},
+            'movie_ratings': {}, 'book_ratings': {}}
+    try:
+        conn = sqlite3.connect(str(db.path))
+    except sqlite3.Error:
+        return data
+    try:
+        for table in ('records', 'doulist_items', 'plan_items'):
+            where = "WHERE TRIM(summary)<>''"
+            if table != 'doulist_items':
+                where += " AND deleted_at=''"
+            try:
+                rows = conn.execute(
+                    f'SELECT media_type, subject_id, summary FROM {table} {where}'
+                ).fetchall()
+            except sqlite3.Error:
+                continue
+            bucket = data[table]
+            for media_type, subject_id, summary in rows:
+                key = (str(media_type), str(subject_id))
+                text = str(summary or '').strip()
+                if text and len(text) > len(bucket.get(key, '')):
+                    bucket[key] = text
+        for table, key_name in (('movie_meta', 'movie_ratings'),
+                                ('book_meta', 'book_ratings')):
+            try:
+                rows = conn.execute(
+                    f'SELECT subject_id, community_rating FROM {table}'
+                    ' WHERE community_rating>0'
+                ).fetchall()
+            except sqlite3.Error:
+                continue
+            data[key_name] = {str(subject_id): float(value or 0)
+                              for subject_id, value in rows if float(value or 0) > 0}
+    finally:
+        conn.close()
+    return data
+
+
+def _restore_intro_rating(db, data: dict) -> int:
+    """把恢复前本机的简介/评分补回快照中的空值（iOS 快照不写这两项）。"""
+    if not data:
+        return 0
+    filled = 0
+    try:
+        conn = sqlite3.connect(str(db.path))
+    except sqlite3.Error:
+        return 0
+    try:
+        for table in ('records', 'doulist_items', 'plan_items'):
+            for (media_type, subject_id), summary in data.get(table, {}).items():
+                try:
+                    cursor = conn.execute(
+                        f"UPDATE {table} SET summary=? WHERE media_type=? AND subject_id=?"
+                        " AND TRIM(summary)=''",
+                        (summary, media_type, subject_id),
+                    )
+                    filled += cursor.rowcount
+                except sqlite3.Error:
+                    continue
+        for table, key_name in (('movie_meta', 'movie_ratings'),
+                                ('book_meta', 'book_ratings')):
+            for subject_id, value in data.get(key_name, {}).items():
+                conn.execute(
+                    f'INSERT INTO {table}(subject_id, community_rating) VALUES (?, ?)'
+                    ' ON CONFLICT(subject_id) DO UPDATE SET community_rating=excluded.community_rating'
+                    ' WHERE community_rating=0',
+                    (subject_id, value),
+                )
+        conn.commit()
+    finally:
+        conn.close()
+    return filled
+
+
 def restore_snapshot(db, manifest: Optional[dict] = None) -> dict:
     """用同步目录中的快照覆盖本地数据库；覆盖前自动备份本地库。"""
     folder = sync_folder(db)
@@ -1519,6 +1603,8 @@ def restore_snapshot(db, manifest: Optional[dict] = None) -> dict:
         raise SyncError('快照校验失败，可能还在同步中，请稍后再试。')
 
     preserved = {key: db.get_setting(key) for key in PRESERVE_ON_RESTORE}
+    # iOS v1.7+ 快照可能不带简介/豆瓣评分（回写时空值也会覆盖），先记下本机值。
+    local_intro_rating = _capture_intro_rating(db)
     local_backup = _backup_local_before_restore(db)
 
     source = sqlite3.connect(str(path))
@@ -1530,6 +1616,7 @@ def restore_snapshot(db, manifest: Optional[dict] = None) -> dict:
         source.close()
 
     db._init_schema()
+    _restore_intro_rating(db, local_intro_rating)
     _restore_local_only_tables(db, local_backup)
     for key, value in preserved.items():
         if value:
@@ -1538,8 +1625,9 @@ def restore_snapshot(db, manifest: Optional[dict] = None) -> dict:
     for key in ('apple_annotations_path', 'apple_library_path'):
         if not preserved.get(key):
             db.delete_setting(key)
-    sync_book_pages(db)
-    sync_movie_durations(db)
+    sync_book_pages(db, force=True)
+    sync_movie_durations(db, force=True)
+    sync_community_ratings(db, force=True)
     _restore_ios_compatibility(db, path)
     persist_movie_durations(db)
     _apply_sidecar_covers(db, path)

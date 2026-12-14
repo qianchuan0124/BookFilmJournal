@@ -111,7 +111,7 @@
 <body>
 <div class="wrap">
 <h1>书影记录 · 数据结构与单元测试</h1>
-<p class="sub">SQLite 主库（16 张表 / 16 个索引） · 云快照与 iOS v1.3 侧车 · 本地书库 / Kindle / 图书笔记 · 本机隔离 · 问题复盘与 unittest（39 项）</p>
+<p class="sub">SQLite 主库（17 张表 / 17 个索引） · 云快照与 iOS v1.3 侧车 · 本地书库 / Kindle / 图书笔记 · 本机隔离 · 问题复盘与 unittest（48 项）</p>
 
 <div class="tabs">
   <button type="button" class="active" onclick="show(0)">① 存储总览</button>
@@ -276,13 +276,13 @@
         <td>从 <code>My Clippings.txt</code> 导入的 Kindle 标注、笔记与书签</td>
       </tr>
     </table>
-    <div class="note"><b>本机隔离设计</b>：<code>local_books</code>、<code>kindle_transfers</code>、<code>kindle_clippings</code>、<code>book_annotations</code>、<code>book_annotation_conflicts</code> 五张表属于 <code>LOCAL_ONLY_TABLES</code>，因为其中包含当前设备的本地文件路径、USB/邮件传输日志与个人笔记；既不参与云同步指纹 <code>state_id</code>，写出快照前会被清空，云恢复后自动从本机恢复前备份还原。笔记内容另通过 <code>notes/book_notes_*.json</code> 合并同步。</div>
+    <div class="note"><b>本机隔离设计</b>：<code>local_book_groups</code>、<code>local_books</code>、<code>kindle_transfers</code>、<code>kindle_clippings</code>、<code>book_annotations</code>、<code>book_annotation_conflicts</code> 六张表属于 <code>LOCAL_ONLY_TABLES</code>，因为其中包含当前设备的本地分组、文件路径、USB/邮件传输日志与个人笔记；既不参与云同步指纹 <code>state_id</code>，写出快照前会被清空，云恢复后自动从本机恢复前备份还原。笔记内容另通过 <code>notes/book_notes_*.json</code> 合并同步。</div>
   </div>
 </div>
 
 <!-- ======================== TAB 1: SQLite 表结构 ======================== -->
 <div class="panel" id="p1">
-  <h2>SQLite 表结构（16 张）</h2>
+  <h2>SQLite 表结构（17 张）</h2>
   <p class="muted">定义位于 <code>app/db.py</code> 的 <code>SCHEMA</code>，旧版本数据库与旧云快照在 <code>Database._init_schema()</code> 中自动补列与迁移。</p>
 
   <div class="tbl-grid">
@@ -493,7 +493,20 @@
     <div class="group-desc">均属于 <code>LOCAL_ONLY_TABLES</code>：包含当前设备的本地文件路径、USB/SMTP 传输记录与图书笔记，不上传数据库快照，云恢复时自动保留本机数据；笔记另通过 notes JSON 合并同步。</div>
 
     <div class="tbl-card" style="grid-column:1/-1">
-      <div class="tbl-head"><span class="tbl-name">local_books<span class="local-tag">LOCAL ONLY</span></span><span class="tbl-purpose">本地电子书库（20 列）</span></div>
+      <div class="tbl-head"><span class="tbl-name">local_book_groups<span class="local-tag">LOCAL ONLY</span></span><span class="tbl-purpose">本地书库分组（6 列）</span></div>
+      <table>
+        <tr><th style="width:170px">列名</th><th style="width:140px">类型</th><th style="width:130px">默认 / 约束</th><th>含义</th></tr>
+        <tr><td class="mono">id</td><td class="mono">INTEGER</td><td class="mono">PK AUTOINCREMENT</td><td>分组主键</td></tr>
+        <tr><td class="mono">name</td><td class="mono">TEXT NOT NULL</td><td class="mono">UNIQUE</td><td>分组名称（如文件夹导入目录名或用户自定义分组）</td></tr>
+        <tr><td class="mono">position</td><td class="mono">INTEGER NOT NULL</td><td class="mono">0</td><td>分组展示顺序</td></tr>
+        <tr><td class="mono">source_dir</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>来源文件夹路径（非空目录导入/扫描时自动建组）</td></tr>
+        <tr><td class="mono">created_at</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>创建时间</td></tr>
+        <tr><td class="mono">updated_at</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>更新时间</td></tr>
+      </table>
+    </div>
+
+    <div class="tbl-card">
+      <div class="tbl-head"><span class="tbl-name">local_books<span class="local-tag">LOCAL ONLY</span></span><span class="tbl-purpose">本地电子书库（22 列）</span></div>
       <table>
         <tr><th style="width:180px">字段</th><th style="width:130px">类型</th><th style="width:110px">默认值</th><th>说明</th></tr>
         <tr class="pk"><td class="mono">id<span class="pk-tag">PK</span></td><td class="mono">INTEGER</td><td class="mono">AUTOINCREMENT</td><td>自增主键</td></tr>
@@ -511,10 +524,12 @@
         <tr><td class="mono">optimized_path</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>面向 Kindle 转换后的优化文件路径（<code>data/books/optimized/</code>）</td></tr>
         <tr><td class="mono">optimized_preset</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>生成优化文件时使用的 Kindle 机型预设</td></tr>
         <tr><td class="mono">created_at / updated_at</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>导入时间与最近更新时间</td></tr>
+        <tr><td class="mono">group_id</td><td class="mono">INTEGER</td><td class="mono">NULL</td><td>所属本地书库分组 ID，对应 <code>local_book_groups.id</code></td></tr>
+        <tr><td class="mono">position</td><td class="mono">INTEGER NOT NULL</td><td class="mono">0</td><td>拖拽自定义排序位置（全局槽位）</td></tr>
         <tr><td class="mono">deleted_at</td><td class="mono">TEXT NOT NULL</td><td class="mono">''</td><td>软删除时间；非空表示在回收站中</td></tr>
       </table>
       <div class="tbl-foot">
-        <div><b>索引</b><code>idx_local_books_deleted(deleted_at)</code> · <code>idx_local_books_sha(sha256)</code> · <code>idx_local_books_path(path)</code></div>
+        <div><b>索引</b><code>idx_local_books_deleted(deleted_at)</code> · <code>idx_local_books_sha(sha256)</code> · <code>idx_local_books_path(path)</code> · <code>idx_local_books_group(group_id)</code></div>
       </div>
     </div>
 
@@ -706,19 +721,19 @@
       <tr><th style="width:210px">隔离集合</th><th style="width:120px">规模</th><th>内容与行为</th></tr>
       <tr>
         <td class="mono">LOCAL_ONLY_TABLES</td>
-        <td>5 张表</td>
-        <td><code>local_books</code>、<code>kindle_transfers</code>、<code>kindle_clippings</code>、<code>book_annotations</code>、<code>book_annotation_conflicts</code>。不计入 <code>state_id</code>；写出云快照前清空；云恢复后由 <code>_restore_local_only_tables()</code> 从恢复前备份逐表复原。笔记内容另走 <code>notes/book_notes_*.json</code> 合并同步。</td>
+        <td>6 张表</td>
+        <td><code>local_book_groups</code>、<code>local_books</code>、<code>kindle_transfers</code>、<code>kindle_clippings</code>、<code>book_annotations</code>、<code>book_annotation_conflicts</code>。不计入 <code>state_id</code>；写出云快照前清空；云恢复后由 <code>_restore_local_only_tables()</code> 从恢复前备份逐表复原。笔记内容另走 <code>notes/book_notes_*.json</code> 合并同步。</td>
       </tr>
       <tr>
         <td class="mono">LOCAL_SETTING_KEYS</td>
-        <td>24 个键</td>
+        <td>28 个键</td>
         <td>写出快照前从快照 <code>settings</code> 中删除，不上传：<br>
-        <code>douban_cookie</code>、<code>book_library_dir</code>、<code>cloud_sync_dir</code>、<code>cloud_sync_last_state</code>、<code>cloud_sync_last_time</code>、<code>cloud_sync_last_snapshot</code>、<code>cloud_sync_auto_backup</code>、<code>cloud_sync_auto_sync</code>、<code>sync_mode</code>、<code>theme</code>、<code>report_theme</code>、<code>display_avatar</code>、<code>kindle_preset</code>、<code>kindle_auto_optimize_import</code>、<code>kindle_auto_send_missing</code>、<code>kindle_smtp_host</code>、<code>kindle_smtp_port</code>、<code>kindle_smtp_user</code>、<code>kindle_smtp_sender</code>、<code>kindle_smtp_receiver</code>、<code>kindle_smtp_ssl</code>、<code>kindle_smtp_password_dpapi</code>、<code>apple_annotations_path</code>、<code>apple_library_path</code></td>
+        <code>douban_cookie</code>、<code>book_library_dir</code>、<code>cloud_sync_dir</code>、<code>cloud_sync_last_state</code>、<code>cloud_sync_last_time</code>、<code>cloud_sync_last_snapshot</code>、<code>cloud_sync_auto_backup</code>、<code>cloud_sync_auto_sync</code>、<code>sync_mode</code>、<code>theme</code>、<code>report_theme</code>、<code>display_avatar</code>、<code>kindle_preset</code>、<code>kindle_auto_optimize_import</code>、<code>kindle_auto_send_missing</code>、<code>kindle_smtp_host</code>、<code>kindle_smtp_port</code>、<code>kindle_smtp_user</code>、<code>kindle_smtp_sender</code>、<code>kindle_smtp_receiver</code>、<code>kindle_smtp_ssl</code>、<code>kindle_smtp_password_dpapi</code>、<code>apple_annotations_path</code>、<code>apple_library_path</code>、<code>summary_skip_ids</code>、<code>rating_skip_ids</code>、<code>cover_skip_ids</code>、<code>backfill_fail_counts</code></td>
       </tr>
       <tr>
         <td class="mono">PRESERVE_ON_RESTORE</td>
-        <td>19 个键</td>
-        <td>云恢复前读取本机值并在覆盖后写回（排除 <code>cloud_sync_last_*</code> 与自动开关簿记，保留 Cookie、书库目录、同步目录、主题、头像与全部 Kindle/自动规则/SMTP 本机配置）。</td>
+        <td>23 个键</td>
+        <td>云恢复前读取本机值并在覆盖后写回（排除 <code>cloud_sync_last_*</code> 与自动开关簿记，保留 Cookie、书库目录、同步目录、主题、头像、豆瓣补全跳过名单及全部 Kindle/自动规则/SMTP 本机配置）。</td>
       </tr>
       <tr>
         <td class="mono">COUNT_TABLES</td>
@@ -777,7 +792,7 @@
   <h2>自动化单元测试概览</h2>
   <div class="stat-row">
     <div class="stat"><b>2</b><span>unittest 测试文件</span></div>
-    <div class="stat"><b>39</b><span>自动化测试用例</span></div>
+    <div class="stat"><b>48</b><span>自动化测试用例</span></div>
     <div class="stat"><b>0</b><span>额外测试框架依赖</span></div>
     <div class="stat"><b>CI</b><span>已接入编译与单测</span></div>
   </div>
@@ -788,7 +803,7 @@
 .venv/bin/python -m compileall -q app main.py packaging tools tests</pre>
   </div>
 
-  <h2>已沉淀的问题场景与回归用例（39 项）</h2>
+  <h2>已沉淀的问题场景与回归用例（48 项）</h2>
   <div class="tbl-grid">
     <!-- Group A: Kindle 标注与 EPUB 解析 -->
     <div class="group-h"><span class="dot-badge" style="background:#58a6ff"></span><span>Kindle 标注与 EPUB 解析</span><span class="group-count">3 项</span></div>
@@ -1017,14 +1032,14 @@
       <div class="rel-body">主榜单采用 <code>评分×100 + sqrt(min(2000, 去空白字数))×2.0</code>（星级绝对主导，同星级按评论详略，最后按日期兜底）；短评精选仅取非空短评前 5 条。</div>
       <div class="case-detail">
         <p><b>遇到场景</b>：4★ 长评不应超越 5★ 无评，超长评论需封顶 2000 字，纯空白短评不应混入短评精选，且海报墙与月/年历代表封面需与移动端保持同一套权重。</p>
-        <p><b>要解决的问题</b>：验证 <code>_rank_score()</code> / <code>_rank_key()</code> 权重边界、2000 字封顶、同分按日期倒序，以及 <code>_render_quotes()</code> 仅输出前 5 条非空短评。</p>
+        <p><b>要解决的问题</b>：验证 <code>_rank_score()</code> / <code>_rank_key()</code> 权重边界、2000 字封顶、同分按日期倒序，以及 <code>_render_quotes()</code> 仅输出前 6 条非空短评。</p>
       </div>
       <span class="status auto">unittest · test_rank_score_and_quotes_align_with_ios_v31</span>
       <span class="test-time">tests/test_reports_and_poster_wall.py</span>
     </div>
   </div>
 
-  <div class="note safe"><b>当前覆盖与边界</b>：<code>tests/test_kindle.py</code>（31 项）与 <code>tests/test_reports_and_poster_wall.py</code>（8 项，其中 1 项需 PySide6）共 <b>39 个自动化用例</b>（标准库 <code>unittest</code>，无需网络）。涉及真实硬件或操作系统特性的场景——如 Kindle USB 挂载与弹出、macOS Keychain / Windows DPAPI 凭据读写、SMTP 外网投递、PySide6 窗口交互与安装包构建——由手工验证与 GitHub Actions 构建流水线补充覆盖。</div>
+  <div class="note safe"><b>当前覆盖与边界</b>：<code>tests/test_kindle.py</code>（34 项）、<code>tests/test_reports_and_poster_wall.py</code>（8 项，其中 1 项在无 PySide6 时跳过）与 <code>tests/test_new_features.py</code>（6 项）共 <b>48 个自动化用例</b>（标准库 <code>unittest</code>，无需网络）。涉及真实硬件或操作系统特性的场景——如 Kindle USB 挂载与弹出、macOS Keychain / Windows DPAPI 凭据读写、SMTP 外网投递、PySide6 窗口交互与安装包构建——由手工验证与 GitHub Actions 构建流水线补充覆盖。</div>
 </div>
 </div>
 

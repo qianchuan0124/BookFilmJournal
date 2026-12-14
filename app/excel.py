@@ -7,26 +7,27 @@ from typing import Optional
 
 from app.db import Database
 from app.media_meta import (
-    book_pages, manual_book_pages, manual_movie_duration, movie_duration,
-    parse_duration, seed_from_doulist_items, set_book_pages, set_movie_duration,
+    book_pages, community_rating, manual_book_pages, manual_movie_duration,
+    movie_duration, parse_duration, seed_from_doulist_items, set_book_pages,
+    set_community_rating, set_movie_duration,
 )
 
 RECORD_HEADERS = [
-    '类型', '状态', '豆瓣ID', '标题', '链接', '评分', '豆瓣标记日期', '本地生效日期',
-    '本地已调整', '评分已调整', '短评已调整', '短评', '简介', '封面URL', '封面路径',
+    '类型', '状态', '豆瓣ID', '标题', '链接', '评分', '豆瓣评分', '豆瓣标记日期', '本地生效日期',
+    '本地已调整', '评分已调整', '短评已调整', '短评', '简介', '豆瓣简介', '封面URL', '封面路径',
     '时长', '页数', '页数手动', '时长手动', '字数', '电子书文件', '来源',
 ]
 DOULIST_HEADERS = ['类型', '豆列ID', '标题', '链接', '条目数', '关系', '顺序', '同步时间']
 DOULIST_ITEM_HEADERS = [
     '豆列ID', '类型', '条目ID', '标题', '链接', '封面URL', '封面路径',
-    '评分', '短评', '简介', '位置', '创建时间',
+    '评分', '短评', '简介', '豆瓣简介', '位置', '创建时间',
     # 下面几列来自 iOS，桌面端只做存储与回写，保证两端互导不丢字段。
     '状态', '时长', '页数', '字数', '年份', '上映日期',
 ]
 PLAN_FOLDER_HEADERS = ['类型', '计划名称', '备注', '顺序']
 BOOK_WORD_HEADERS = ['豆瓣ID', '字数', '电子书文件']
 PLAN_HEADERS = ['计划名称', '顺序', '类型', '条目ID', '标题', '链接', '封面URL',
-                '封面路径', '来源', '来源ID', '备注', '状态', '上映日期']
+                '封面路径', '来源', '来源ID', '备注', '豆瓣简介', '状态', '上映日期']
 RECYCLE_RECORD_HEADERS = RECORD_HEADERS + ['删除时间', '删除来源']
 RECYCLE_DOULIST_HEADERS = DOULIST_HEADERS + ['删除时间']
 RECYCLE_PLAN_FOLDER_HEADERS = PLAN_FOLDER_HEADERS + ['删除时间']
@@ -61,11 +62,12 @@ def _record_row(row) -> list:
     media_type = row['media_type']
     return [
         row['media_type'], _status_text(media_type, row['status']), row['subject_id'],
-        row['title'], row['url'], int(row['rating'] or 0), row['marked_date'],
+        row['title'], row['url'], int(row['rating'] or 0),
+        (community_rating(media_type, row['subject_id']) or ''), row['marked_date'],
         row['effective_date'], '是' if row['date_overridden'] else '否',
         '是' if row['rating_overridden'] else '否',
         '是' if row['comment_overridden'] else '否',
-        row['comment'], row['intro'], row['cover_url'], row['cover_path'],
+        row['comment'], row['intro'], row['summary'], row['cover_url'], row['cover_path'],
         (movie_duration(row['subject_id']) or '') if media_type == 'movie' else '',
         book_pages(row['subject_id']) or '' if media_type == 'book' else '',
         ('是' if manual_book_pages(row['subject_id']) else '否') if media_type == 'book' else '',
@@ -78,7 +80,8 @@ def _doulist_item_row(douban_id: str, item) -> list:
     return [
         douban_id, item['media_type'], item['subject_id'], item['title'],
         item['url'], item['cover_url'], item['cover_path'], item['rating'],
-        item['comment'], item['intro'], item['position'], item['create_time'],
+        item['comment'], item['intro'], item['summary'], item['position'],
+        item['create_time'],
         _status_text(item['media_type'], item['status']),
         _meta_int(item, 'duration_minutes'), _meta_int(item, 'pages'),
         _meta_int(item, 'word_count'), item['year'], item['release_date'],
@@ -162,7 +165,7 @@ def export_excel(db: Database, path: str) -> dict:
                 rows.append([
                     folder['title'], position, media_type, item['subject_id'], item['title'],
                     item['url'], item['cover_url'], item['cover_path'], item['source'],
-                    item['source_id'], item['note'],
+                    item['source_id'], item['note'], item['summary'],
                     _status_text(media_type, item['status']), item['release_date'],
                 ])
         _write_sheet(ws, PLAN_HEADERS, rows)
@@ -206,6 +209,7 @@ def export_excel(db: Database, path: str) -> dict:
             item['folder_title'] or '默认计划', item['position'], item['media_type'],
             item['subject_id'], item['title'], item['url'], item['cover_url'],
             item['cover_path'], item['source'], item['source_id'], item['note'],
+            item['summary'] or '',
             _status_text(item['media_type'], item['status']), item['release_date'],
             item['deleted_at'],
         ])
@@ -346,18 +350,27 @@ def _record_from_row(row: dict, fallback_type: str) -> Optional[dict]:
         'comment_overridden': _bool(row.get('短评已调整')) if '短评已调整' in row else None,
         'comment': _text(row.get('短评')),
         'intro': _text(row.get('简介')),
+        '_summary': _text(row.get('豆瓣简介')),
         'cover_url': _text(row.get('封面URL')),
         'cover_path': _text(row.get('封面路径')),
         'word_count': _int(row.get('字数')),
         'book_file': _text(row.get('电子书文件')),
         'source': _text(row.get('来源')) or 'excel',
         # 时长 / 页数不属于 records 列，导入后写入本机元数据缓存。
+        '_community_rating': _float(row.get('豆瓣评分')),
         '_duration': _duration_minutes(row.get('时长')),
         '_pages': _int(row.get('页数')),
         # 老文件没有这两个列：按「手动」处理，保持原有导入行为。
         '_pages_manual': _bool(row.get('页数手动')) if '页数手动' in row else True,
         '_duration_manual': _bool(row.get('时长手动')) if '时长手动' in row else True,
     }
+
+
+def _float(value) -> float:
+    try:
+        return round(float(str(value).strip()), 1)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _duration_minutes(value) -> int:
@@ -388,6 +401,7 @@ def _doulist_item_from_row(row: dict) -> Optional[dict]:
         'rating': _int(row.get('评分')),
         'comment': _text(row.get('短评')),
         'intro': _text(row.get('简介')),
+        'summary': _text(row.get('豆瓣简介')),
         'position': _int(row.get('位置')),
         'status': _parse_item_status(row.get('状态')),
         'duration_minutes': _duration_minutes(row.get('时长')),
@@ -407,6 +421,14 @@ def _apply_metadata(records: list[dict], db: Database) -> None:
         if key in seen:
             continue
         seen.add(key)
+        score = record.get('_community_rating') or 0
+        if score > 0:
+            # 走 media_meta：同时写本机缓存，导入后卡片立即显示豆瓣评分。
+            set_community_rating(record['media_type'], str(record['subject_id']),
+                                 score, db=db)
+        summary = record.get('_summary') or ''
+        if summary:
+            db.set_record_summary(record['media_type'], str(record['subject_id']), summary)
         if record['media_type'] == 'movie' and record.get('_duration'):
             set_movie_duration(record['subject_id'], record['_duration'], db=db,
                                manual=bool(record.get('_duration_manual', True)))
@@ -504,6 +526,10 @@ def import_excel(db: Database, path: str) -> dict:
                     stats['errors'].append(f'豆列条目找不到对应豆列：{douban_id}')
                     continue
                 db.replace_doulist_items(int(doulist['id']), items)
+                for item in items:
+                    if item.get('summary'):
+                        db.set_item_summary(item['media_type'], item['subject_id'],
+                                            item['summary'])
                 stats['doulist_items'] += len(items)
 
         if '计划文件夹' in workbook.sheetnames:
@@ -553,6 +579,9 @@ def import_excel(db: Database, path: str) -> dict:
                 }, folder_id=folder_id, position=position if position >= 0 else None)
                 if added:
                     stats['plans_added'] += 1
+                summary = _text(row.get('豆瓣简介'))
+                if summary:
+                    db.set_item_summary(media_type, subject_id, summary)
 
         if '回收站记录' in workbook.sheetnames:
             deleted_records = []

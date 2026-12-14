@@ -12,7 +12,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from app.config import AVATAR_DIR, CACHE_DIR, COVERS_DIR, MEDIA_LABELS, ROOT
 from app.db import Database
-from app.media_meta import ensure_subject_meta
+from app.media_meta import ensure_subject_meta, set_community_rating
 
 _UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
        'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36')
@@ -468,6 +468,113 @@ def _write_cover(path: Path, data: bytes) -> str:
     temp.write_bytes(data)
     os.replace(temp, path)
     return _cover_relative(path)
+
+
+def fetch_community_rating(media_type: str, subject_id: str,
+                           timeout: float = 10, cookie: str = ''):
+    """抓豆瓣条目评分：返回 0-10 分；条目没有评分返回 0.0；风控/网络失败返回 None。
+
+    影视走 subject_abstract（比条目页轻量），书籍走 rexxar 详情；
+    两个接口的风控是分开的，任一可用就能补上。
+    """
+    import requests
+
+    subject_id = str(subject_id or '').strip()
+    if not subject_id.isdigit():
+        return 0.0
+    host = 'book' if media_type == 'book' else 'movie'
+    if media_type == 'movie':
+        url = f'https://movie.douban.com/j/subject_abstract?subject_id={subject_id}'
+        headers = {'User-Agent': _UA, 'Referer': f'https://movie.douban.com/subject/{subject_id}/'}
+    else:
+        url = f'https://m.douban.com/rexxar/api/v2/book/{subject_id}?ck=&for_mobile=1'
+        headers = {'User-Agent': _UA_MOBILE,
+                   'Referer': f'https://m.douban.com/book/subject/{subject_id}/',
+                   'Accept': 'application/json'}
+    if cookie:
+        headers['Cookie'] = cookie
+    try:
+        response = requests.get(url, headers=headers, timeout=timeout)
+    except requests.RequestException:
+        return None
+    if response.status_code in (403, 418, 429) or (
+            response.status_code == 400 and 'rate_limit' in response.text):
+        return None
+    if response.status_code != 200:
+        return 0.0
+    try:
+        data = response.json()
+    except ValueError:
+        return 0.0
+    if media_type == 'movie':
+        subject = data.get('subject') or {}
+        value = subject.get('rate') or subject.get('rating')
+    else:
+        rating = data.get('rating') or {}
+        value = rating.get('value') if isinstance(rating, dict) else rating
+    try:
+        return max(0.0, min(10.0, round(float(value or 0), 1)))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def fetch_subject_summary(media_type: str, subject_id: str,
+                          timeout: float = 10, cookie: str = ''):
+    """抓豆瓣条目的剧情/内容简介。
+
+    返回简介文本；条目本身没有简介时返回 ''；命中风控/网络失败返回 None
+    （调用方据此暂停本轮，避免把“暂时抓不到”误记成“条目没简介”）。
+    """
+    import re
+
+    import requests
+
+    subject_id = str(subject_id or '').strip()
+    if not subject_id.isdigit():
+        return ''
+    host = 'book' if media_type == 'book' else 'movie'
+    headers = {
+        'User-Agent': _UA_MOBILE,
+        'Referer': f'https://m.douban.com/{host}/subject/{subject_id}/',
+        'Accept': 'application/json',
+    }
+    intro = ''
+    url = f'https://m.douban.com/rexxar/api/v2/{host}/{subject_id}?ck=&for_mobile=1'
+    if cookie:
+        headers['Cookie'] = cookie
+    try:
+        response = requests.get(url, headers=headers, timeout=timeout)
+        if response.status_code in (403, 418, 429) or (
+                response.status_code == 400 and 'rate_limit' in response.text):
+            # 风控：别当成“条目没有简介”，交给上层稍后再试。
+            return None
+        if response.status_code == 200:
+            intro = (response.json().get('intro') or '').strip()
+    except requests.RequestException:
+        return None
+    except ValueError:
+        intro = ''
+    # 兜底：移动版条目页的 meta description（"…豆瓣评分：x 简介：正文"）。
+    # 两个来源偶尔一个偏短（rexxar 截断、页面摘要省略号），取更长的那个。
+    try:
+        page_headers = {'User-Agent': _UA_MOBILE}
+        if cookie:
+            page_headers['Cookie'] = cookie
+        page = requests.get(f'https://m.douban.com/{host}/subject/{subject_id}/',
+                            headers=page_headers, timeout=timeout)
+    except requests.RequestException:
+        return intro
+    if page.status_code == 403:
+        return intro if intro else None
+    if page.status_code != 200:
+        return intro
+    match = re.search(r'<meta[^>]+(?:name|property)="(?:description|og:description)"'
+                      r'[^>]+content="([^"]+)"', page.text)
+    if not match:
+        return intro
+    text = match.group(1).replace('&quot;', '"').replace('&amp;', '&').strip()
+    text = re.sub(r'^.*?简介[:：]\s*', '', text).strip()
+    return text if len(text) > len(intro) else intro
 
 
 def fetch_cover(cover_url: str, media_type: str, subject_id: str, referer: str = '',
@@ -952,6 +1059,15 @@ def sync_to_db(media_types: list[str], user_id: str, cookie: str, db: Database,
                         doulist['url'], item_count_value, doulist.get('relation', 'created'),
                     )
                     deleted_items += db.merge_doulist_items(doulist_id, items, mode=sync_mode)
+                    # 豆列接口自带豆瓣评分，顺手存下来给记录/计划兜底展示。
+                    for item in items:
+                        try:
+                            score = float(item.get('community_rating') or 0)
+                        except (TypeError, ValueError):
+                            score = 0.0
+                        if score > 0:
+                            set_community_rating(item['media_type'], item['subject_id'],
+                                                 score, db=db)
                     list_count += 1
                     item_count += len(items)
                 summary['doulists'] = {

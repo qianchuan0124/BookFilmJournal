@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS records (
     comment_overridden INTEGER NOT NULL DEFAULT 0,
     comment TEXT NOT NULL DEFAULT '',
     intro TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
     word_count INTEGER NOT NULL DEFAULT 0,
     book_file TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT 'douban',
@@ -141,12 +142,14 @@ CREATE TABLE IF NOT EXISTS book_meta (
     subject_id TEXT PRIMARY KEY,
     pages INTEGER NOT NULL DEFAULT 0,
     pages_manual INTEGER NOT NULL DEFAULT 0,
+    community_rating REAL NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS movie_meta (
     subject_id TEXT PRIMARY KEY,
     duration_minutes INTEGER NOT NULL DEFAULT 0,
     duration_manual INTEGER NOT NULL DEFAULT 0,
+    community_rating REAL NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS settings (
@@ -398,6 +401,7 @@ class Database:
                 ('deleted_by', "TEXT NOT NULL DEFAULT ''"),
                 ('rating_overridden', 'INTEGER NOT NULL DEFAULT 0'),
                 ('comment_overridden', 'INTEGER NOT NULL DEFAULT 0'),
+                ('summary', "TEXT NOT NULL DEFAULT ''"),
             ):
                 if column not in columns:
                     conn.execute(f'ALTER TABLE records ADD COLUMN {column} {definition}')
@@ -411,6 +415,7 @@ class Database:
             # iOS 侧条目带状态/时长/页数/字数/年份/上映日期，补齐列以便 Excel 双向无损。
             for table, extra in (
                 ('doulist_items', (
+                    ('summary', "TEXT NOT NULL DEFAULT ''"),
                     ('status', "TEXT NOT NULL DEFAULT 'done'"),
                     ('duration_minutes', 'INTEGER NOT NULL DEFAULT 0'),
                     ('pages', 'INTEGER NOT NULL DEFAULT 0'),
@@ -419,8 +424,15 @@ class Database:
                     ('release_date', "TEXT NOT NULL DEFAULT ''"),
                 )),
                 ('plan_items', (
+                    ('summary', "TEXT NOT NULL DEFAULT ''"),
                     ('status', "TEXT NOT NULL DEFAULT 'done'"),
                     ('release_date', "TEXT NOT NULL DEFAULT ''"),
+                )),
+                ('book_meta', (
+                    ('community_rating', 'REAL NOT NULL DEFAULT 0'),
+                )),
+                ('movie_meta', (
+                    ('community_rating', 'REAL NOT NULL DEFAULT 0'),
                 )),
             ):
                 present = [row[1] for row in conn.execute(f'PRAGMA table_info({table})')]
@@ -1602,6 +1614,148 @@ class Database:
             for media_type, subject_id in unique:
                 self._refresh_items_conn(conn, media_type, subject_id)
 
+    def set_community_rating(self, media_type: str, subject_id: str, rating: float,
+                             updated_at: str = '') -> None:
+        """写入豆瓣条目评分（0-10 分制，0 表示未知）。"""
+        table = 'book_meta' if media_type == 'book' else 'movie_meta'
+        value = round(float(rating or 0), 1)
+        if value < 0:
+            value = 0.0
+        stamp = updated_at or _now()
+        with self._connect() as conn:
+            row = conn.execute(
+                f'SELECT community_rating, updated_at FROM {table} WHERE subject_id=?',
+                (str(subject_id),),
+            ).fetchone()
+            if row and float(row['community_rating'] or 0) == value:
+                return
+            if row and not is_newer_or_unknown(stamp, row['updated_at']):
+                return
+            if media_type == 'book':
+                conn.execute('''
+                    INSERT INTO book_meta(subject_id, pages, pages_manual, community_rating, updated_at)
+                    VALUES (?, 0, 0, ?, ?)
+                    ON CONFLICT(subject_id) DO UPDATE SET
+                        community_rating=excluded.community_rating,
+                        updated_at=excluded.updated_at
+                ''', (str(subject_id), value, stamp))
+            else:
+                conn.execute('''
+                    INSERT INTO movie_meta(subject_id, duration_minutes, duration_manual,
+                                           community_rating, updated_at)
+                    VALUES (?, 0, 0, ?, ?)
+                    ON CONFLICT(subject_id) DO UPDATE SET
+                        community_rating=excluded.community_rating,
+                        updated_at=excluded.updated_at
+                ''', (str(subject_id), value, stamp))
+
+    def community_rating_entries(self, media_type: str) -> list[dict]:
+        table = 'book_meta' if media_type == 'book' else 'movie_meta'
+        with self._connect() as conn:
+            rows = conn.execute(
+                f'SELECT subject_id, community_rating, updated_at FROM {table}'
+                ' WHERE community_rating>0 ORDER BY subject_id'
+            ).fetchall()
+        return [{'subject_id': str(row['subject_id']),
+                 'rating': float(row['community_rating'] or 0),
+                 'updated_at': row['updated_at'] or ''} for row in rows]
+
+    def subjects_missing_community_rating(self, records_only: bool = False
+                                          ) -> list[tuple[str, str]]:
+        """还没有豆瓣评分的条目（记录、豆列、计划任一处出现都算）。
+
+        records_only=True 时只看记录表：联网补评分只针对记录，避免为豆列/计划
+        里的整库条目集中请求豆瓣触发风控；豆列/计划评分由 Top250 缓存离线补。
+        """
+        scope = ("SELECT media_type, subject_id FROM records WHERE deleted_at=''"
+                 if records_only else """
+                    SELECT media_type, subject_id FROM records WHERE deleted_at=''
+                    UNION
+                    SELECT media_type, subject_id FROM doulist_items
+                    UNION
+                    SELECT media_type, subject_id FROM plan_items WHERE deleted_at=''
+                 """)
+        with self._connect() as conn:
+            rows = conn.execute(f"""
+                SELECT DISTINCT s.media_type, s.subject_id FROM ({scope}) s
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM movie_meta m
+                    WHERE s.media_type='movie' AND m.subject_id=s.subject_id
+                      AND m.community_rating>0)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM book_meta b
+                    WHERE s.media_type='book' AND b.subject_id=s.subject_id
+                      AND b.community_rating>0)
+            """).fetchall()
+        return [(str(row[0]), str(row[1])) for row in rows]
+
+    def set_record_summary(self, media_type: str, subject_id: str, summary: str) -> int:
+        """把豆瓣简介写进该条目的记录：空值直接填，已有更短的才用更长的替换。"""
+        text = (summary or '').strip()
+        if not text:
+            return 0
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE records SET summary=? WHERE media_type=? AND subject_id=? "
+                "AND (TRIM(summary)='' OR LENGTH(summary)<LENGTH(?))",
+                (text, str(media_type), str(subject_id), text),
+            )
+            return cur.rowcount
+
+    def set_item_summary(self, media_type: str, subject_id: str, summary: str) -> int:
+        """把豆瓣简介写进豆列/计划条目：空值直接填，已有更短的才替换。"""
+        text = (summary or '').strip()
+        if not text:
+            return 0
+        updated = 0
+        with self._connect() as conn:
+            for table in ('doulist_items', 'plan_items'):
+                cur = conn.execute(
+                    f"UPDATE {table} SET summary=? WHERE media_type=? AND subject_id=? "
+                    "AND (TRIM(summary)='' OR LENGTH(summary)<LENGTH(?))",
+                    (text, str(media_type), str(subject_id), text),
+                )
+                updated += cur.rowcount
+        return updated
+
+    def short_summary_subjects(self, max_len: int = 120) -> list[tuple[str, str]]:
+        """已有简介但明显偏短的条目（多为上次抓到页面摘要截断），需要重抓补全。"""
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT media_type, subject_id FROM records
+                WHERE TRIM(summary)<>'' AND LENGTH(summary)<? AND deleted_at=''
+                UNION
+                SELECT media_type, subject_id FROM doulist_items
+                WHERE TRIM(summary)<>'' AND LENGTH(summary)<?
+                UNION
+                SELECT media_type, subject_id FROM plan_items
+                WHERE TRIM(summary)<>'' AND LENGTH(summary)<? AND deleted_at=''
+            """, (max_len, max_len, max_len)).fetchall()
+        return [(str(row[0]), str(row[1])) for row in rows]
+
+    def items_missing_summary(self) -> list[tuple[str, str]]:
+        """豆列（无短评）/计划（无说明）里还没有豆瓣简介的条目。"""
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT media_type, subject_id FROM doulist_items
+                WHERE TRIM(summary)='' AND TRIM(comment)=''
+                UNION
+                SELECT media_type, subject_id FROM plan_items
+                WHERE TRIM(summary)='' AND TRIM(note)='' AND deleted_at=''
+            """).fetchall()
+        return [(str(row[0]), str(row[1])) for row in rows]
+
+    def subjects_missing_summary(self) -> list[tuple[str, str, str]]:
+        """还没有豆瓣简介的记录（想读/想看/已看/已读都算）。"""
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT media_type, subject_id, MAX(title) FROM records
+                WHERE deleted_at='' AND TRIM(summary)=''
+                GROUP BY media_type, subject_id
+                ORDER BY media_type, subject_id
+            """).fetchall()
+        return [(str(row[0]), str(row[1]), row[2] or '') for row in rows]
+
     def doulist_item_meta_entries(self) -> list[dict]:
         """豆列条目自带页数/时长时，可作为书籍页数、影片时长的来源。"""
         with self._connect() as conn:
@@ -1842,10 +1996,12 @@ class Database:
                 (SELECT COUNT(*) FROM doulist_items i
                  WHERE i.doulist_id=d.id) AS local_count,
                 (SELECT COUNT(*) FROM doulist_items i
-                 JOIN records r ON r.media_type=i.media_type
-                     AND r.subject_id=i.subject_id AND r.status='done'
-                     AND r.deleted_at=''
-                 WHERE i.doulist_id=d.id) AS read_count
+                 WHERE i.doulist_id=d.id AND EXISTS (
+                     SELECT 1 FROM records r
+                     WHERE r.media_type=i.media_type
+                         AND r.subject_id=i.subject_id AND r.status='done'
+                         AND r.deleted_at=''
+                 )) AS read_count
             FROM doulists d
         '''
         conditions = ["d.deleted_at=''"]
@@ -1862,32 +2018,31 @@ class Database:
         with self._connect() as conn:
             return conn.execute(query, params).fetchall()
 
-    def move_doulist(self, doulist_id: int, offset: int,
-                     visible_types: Optional[Iterable[str]] = None) -> bool:
+    def reorder_doulists(self, ordered_ids, visible_types=None) -> None:
+        """拖拽排序后按给定顺序重排豆列（只调整可见类型的槽位，其他类型原位不动）。"""
+        ids = [int(value) for value in ordered_ids]
+        if not ids:
+            return
         with self._connect() as conn:
-            rows = conn.execute('''
+            rows = conn.execute("""
                 SELECT id, media_type FROM doulists WHERE deleted_at=''
                 ORDER BY position, id
-            ''').fetchall()
+            """).fetchall()
             all_ids = [int(item['id']) for item in rows]
-            if doulist_id not in all_ids:
-                return False
-            visible_set = {str(value) for value in visible_types} if visible_types else None
-            ids = [int(item['id']) for item in rows
-                   if visible_set is None or item['media_type'] in visible_set]
-            index = ids.index(doulist_id)
-            target = index + offset
-            if target < 0 or target >= len(ids):
-                return False
-            ids[index], ids[target] = ids[target], ids[index]
-            visible_ids = set(ids)
-            ordered = iter(ids)
-            new_order = [next(ordered) if doulist_id_value in visible_ids else doulist_id_value
-                         for doulist_id_value in all_ids]
-            for position, doulist_id_value in enumerate(new_order):
+            if not all_ids:
+                return
+            visible = {str(value) for value in visible_types} if visible_types else None
+            visible_ids = [int(item['id']) for item in rows
+                           if visible is None or item['media_type'] in visible]
+            visible_set = set(visible_ids)
+            ordered = [value for value in ids if value in visible_set]
+            ordered += [value for value in visible_ids if value not in set(ordered)]
+            slots = iter(ordered)
+            new_order = [next(slots) if value in visible_set else value
+                         for value in all_ids]
+            for position, value in enumerate(new_order):
                 conn.execute('UPDATE doulists SET position=? WHERE id=?',
-                             (position, doulist_id_value))
-            return True
+                             (position, value))
 
     def doulist_items(self, doulist_id: int) -> list[sqlite3.Row]:
         with self._connect() as conn:
@@ -1895,7 +2050,8 @@ class Database:
                 SELECT i.*,
                     CASE WHEN r.id IS NULL THEN 0 ELSE 1 END AS is_read,
                     COALESCE(NULLIF(r.effective_date, ''), r.marked_date) AS read_date,
-                    r.rating AS read_rating
+                    r.rating AS read_rating,
+                    COALESCE(r.comment, '') AS read_comment
                 FROM doulist_items i
                 LEFT JOIN records r ON r.media_type=i.media_type
                     AND r.subject_id=i.subject_id AND r.status='done'
@@ -1904,28 +2060,15 @@ class Database:
                 ORDER BY i.position, i.id
             ''', (doulist_id,)).fetchall()
 
-    def move_doulist_item(self, item_id: int, offset: int) -> bool:
+    def reorder_doulist_items(self, ordered_ids) -> None:
+        """按给定顺序重排豆列条目（拖拽排序后调用）。"""
+        ids = [int(value) for value in ordered_ids]
+        if not ids:
+            return
         with self._connect() as conn:
-            row = conn.execute('SELECT doulist_id FROM doulist_items WHERE id=?',
-                               (item_id,)).fetchone()
-            if not row:
-                return False
-            doulist_id = int(row['doulist_id'])
-            rows = conn.execute('''
-                SELECT id FROM doulist_items WHERE doulist_id=? ORDER BY position, id
-            ''', (doulist_id,)).fetchall()
-            ids = [int(item['id']) for item in rows]
-            if item_id not in ids:
-                return False
-            index = ids.index(item_id)
-            target = index + offset
-            if target < 0 or target >= len(ids):
-                return False
-            ids[index], ids[target] = ids[target], ids[index]
-            for position, item_id_value in enumerate(ids):
+            for position, item_id in enumerate(ids):
                 conn.execute('UPDATE doulist_items SET position=? WHERE id=?',
-                             (position, item_id_value))
-            return True
+                             (position, item_id))
 
     def add_plan_folder(self, media_type: str, title: str, note: str = '',
                         position: Optional[int] = None) -> Optional[int]:
@@ -2058,14 +2201,18 @@ class Database:
             return conn.execute('''
                 SELECT f.*,
                     (SELECT COUNT(*) FROM plan_items i
-                     WHERE i.folder_id=f.id AND i.deleted_at='') AS item_count,
+                     WHERE i.folder_id=f.id AND i.media_type=f.media_type AND i.deleted_at='') AS item_count,
                     (SELECT COUNT(*) FROM plan_items i
-                     JOIN records r ON r.media_type=i.media_type
-                         AND r.subject_id=i.subject_id AND r.status='done'
-                         AND r.deleted_at=''
-                     WHERE i.folder_id=f.id AND i.deleted_at='') AS read_count,
+                     WHERE i.folder_id=f.id AND i.media_type=f.media_type AND i.deleted_at=''
+                       AND EXISTS (
+                           SELECT 1 FROM records r
+                           WHERE r.media_type=i.media_type
+                               AND r.subject_id=i.subject_id AND r.status='done'
+                               AND r.deleted_at=''
+                       )) AS read_count,
                     (SELECT i.cover_path FROM plan_items i
-                     WHERE i.folder_id=f.id AND i.cover_path<>'' AND i.deleted_at=''
+                     WHERE i.folder_id=f.id AND i.media_type=f.media_type
+                       AND i.cover_path<>'' AND i.deleted_at=''
                      ORDER BY i.position, i.id LIMIT 1) AS cover_path
                 FROM plan_folders f
                 WHERE f.media_type=? AND f.deleted_at=''
@@ -2164,29 +2311,27 @@ class Database:
         with self._connect() as conn:
             return conn.execute(query, params).fetchall()
 
-    def move_plan_folder(self, folder_id: int, offset: int) -> bool:
+    def reorder_plan_folders(self, ordered_ids) -> None:
+        """拖拽排序后按给定顺序重排计划文件夹。"""
+        ids = [int(value) for value in ordered_ids]
+        if not ids:
+            return
         with self._connect() as conn:
             row = conn.execute('SELECT media_type FROM plan_folders WHERE id=?',
-                               (folder_id,)).fetchone()
+                               (ids[0],)).fetchone()
             if not row:
-                return False
+                return
             media_type = row['media_type']
-            rows = conn.execute('''
+            existing = [int(item['id']) for item in conn.execute("""
                 SELECT id FROM plan_folders WHERE media_type=? AND deleted_at=''
                 ORDER BY position, id
-            ''', (media_type,)).fetchall()
-            ids = [int(item['id']) for item in rows]
-            if folder_id not in ids:
-                return False
-            index = ids.index(folder_id)
-            target = index + offset
-            if target < 0 or target >= len(ids):
-                return False
-            ids[index], ids[target] = ids[target], ids[index]
-            for position, folder_id_value in enumerate(ids):
+            """, (media_type,)).fetchall()]
+            existing_set = set(existing)
+            order = [value for value in ids if value in existing_set]
+            order += [value for value in existing if value not in set(order)]
+            for position, value in enumerate(order):
                 conn.execute('UPDATE plan_folders SET position=? WHERE id=?',
-                             (position, folder_id_value))
-            return True
+                             (position, value))
 
     def _renumber_plan_folders(self, conn: sqlite3.Connection, media_type: str) -> None:
         rows = conn.execute('''
@@ -2275,7 +2420,8 @@ class Database:
             SELECT i.*,
                 CASE WHEN r.id IS NULL THEN 0 ELSE 1 END AS is_read,
                 COALESCE(NULLIF(r.effective_date, ''), r.marked_date) AS read_date,
-                r.rating AS read_rating
+                r.rating AS read_rating,
+                COALESCE(r.comment, '') AS read_comment
             FROM plan_items i
             JOIN plan_folders f ON f.id=i.folder_id AND f.deleted_at=''
             LEFT JOIN records r ON r.media_type=i.media_type
@@ -2354,29 +2500,15 @@ class Database:
         with self._connect() as conn:
             conn.execute('DELETE FROM plan_items WHERE id=?', (item_id,))
 
-    def move_plan_item(self, item_id: int, offset: int) -> bool:
+    def reorder_plan_items(self, ordered_ids) -> None:
+        """按给定顺序重排计划条目（拖拽排序后调用）。"""
+        ids = [int(value) for value in ordered_ids]
+        if not ids:
+            return
         with self._connect() as conn:
-            row = conn.execute('SELECT folder_id FROM plan_items WHERE id=?',
-                               (item_id,)).fetchone()
-            if not row:
-                return False
-            folder_id = int(row['folder_id'])
-            rows = conn.execute('''
-                SELECT id FROM plan_items WHERE folder_id=? AND deleted_at=''
-                ORDER BY position, id
-            ''', (folder_id,)).fetchall()
-            ids = [int(item['id']) for item in rows]
-            if item_id not in ids:
-                return False
-            index = ids.index(item_id)
-            target = index + offset
-            if target < 0 or target >= len(ids):
-                return False
-            ids[index], ids[target] = ids[target], ids[index]
-            for position, item_id_value in enumerate(ids):
+            for position, item_id in enumerate(ids):
                 conn.execute('UPDATE plan_items SET position=? WHERE id=?',
-                             (position, item_id_value))
-            return True
+                             (position, item_id))
 
     def _renumber_plan_items(self, conn: sqlite3.Connection, folder_id: int) -> None:
         rows = conn.execute('''
@@ -2526,6 +2658,16 @@ class Database:
         params.append(int(limit))
         with self._connect() as conn:
             return conn.execute(query, params).fetchall()
+
+    def get_local_book_by_record_id(self, record_id: int) -> Optional[sqlite3.Row]:
+        rid = int(record_id or 0)
+        if not rid:
+            return None
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM local_books WHERE record_id=? AND deleted_at='' LIMIT 1",
+                (rid,),
+            ).fetchone()
 
     def get_local_book(self, book_id: int) -> Optional[sqlite3.Row]:
         with self._connect() as conn:

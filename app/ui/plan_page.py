@@ -18,15 +18,19 @@ from qfluentwidgets import (
 
 from app.config import MEDIA_NOUNS, PLANS_DIR, READ_LABELS
 from app.db import Database
+from app.top250 import rank_of
+from app.ui.badges import BadgeLabel
+from app.ui.formatting import display_title, item_summary
 from app.media_meta import (
-    book_item_stats, book_stats_text_full, movie_item_stats, movie_stats_text,
+    book_item_stats, book_stats_text_full, community_rating, movie_item_stats, movie_stats_text,
 )
 from app.profile import effective_name
 from app.ui.dialogs import open_item_detail, open_record_detail
+from app.ui.drag_sort import DragReorderController
 from app.ui.read_stamp import ReadStamp
 from app.ui.segmented import SegmentedSwitch
 from app.ui.scroll_area import SmoothScrollArea
-from app.ui.styles import progress_style, search_edit_style, surface_style, primary_button
+from app.ui.styles import connect_theme_weak, progress_style, search_edit_style, surface_style, primary_button
 from app.ui.record_card import _cover_bg_color, _cover_pixmap, _elide_to_lines, _highlight_html
 
 SOURCE_LABELS = {'wish': '想看/想读', 'doulist': '豆列', 'manual': '手动'}
@@ -88,7 +92,6 @@ def _search_snippet(title: str, intro: str, keyword: str) -> str:
 
 class PlanFolderCard(QFrame):
     open_requested = Signal(int)
-    move_requested = Signal(int, int)
     delete_requested = Signal(int)
 
     def __init__(self, folder, parent=None):
@@ -99,31 +102,33 @@ class PlanFolderCard(QFrame):
         self.setCursor(Qt.PointingHandCursor)
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setStyleSheet(surface_style('planFolderCard', 12))
-        qconfig.themeChanged.connect(self._apply_theme)
+        connect_theme_weak(self)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(7)
+        layout.setContentsMargins(12, 12, 12, 10)
+        layout.setSpacing(8)
         cover = QLabel(self)
-        cover.setFixedSize(194, 272)
-        cover.setPixmap(_folder_pixmap(folder, 194, 272))
-        cover.setStyleSheet(f'background:{_cover_bg_color()}; border-radius:7px;')
+        cover.setFixedSize(190, 266)
+        cover.setPixmap(_folder_pixmap(folder, 190, 266))
+        cover.setStyleSheet(f'background:{_cover_bg_color()}; border-radius:8px;')
         layout.addWidget(cover)
 
         title = StrongBodyLabel('', self)
         title.setWordWrap(True)
-        title.setText(_elide_to_lines(title, folder['title'] or '', 194, 2))
+        title.setFixedHeight(40)
+        title.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        title.setText(_elide_to_lines(title, folder['title'] or '', 190, 2))
         title.setToolTip(folder['title'] or '')
         layout.addWidget(title)
 
         footer = QHBoxLayout()
-        footer.setSpacing(2)
+        footer.setSpacing(4)
         total = int(folder['item_count'] or 0)
         read = min(total, int(folder['read_count'] or 0))
         stats = CaptionLabel(_count_text(folder['media_type'], read, total), self)
-        stats.setTextColor('#4b5563', '#b9b5aa')
+        stats.setTextColor('#57534e', '#b9b5aa')
         layout.addWidget(stats)
         progress = QProgressBar(self)
-        progress.setFixedHeight(7)
+        progress.setFixedHeight(5)
         progress.setRange(0, max(1, total))
         progress.setValue(read)
         progress.setTextVisible(False)
@@ -131,19 +136,11 @@ class PlanFolderCard(QFrame):
         progress.setVisible(total > 0)
         self.progress_bar = progress
         layout.addWidget(progress)
+        if total and read == total:
+            done_lbl = CaptionLabel('已完成', self)
+            done_lbl.setTextColor('#4f7d3a', '#7fae68')
+            footer.addWidget(done_lbl)
         footer.addStretch(1)
-        up_button = TransparentToolButton(FluentIcon.UP, self)
-        up_button.setIconSize(QSize(12, 12))
-        up_button.setFixedSize(24, 24)
-        up_button.setToolTip('上移计划')
-        up_button.clicked.connect(lambda: self.move_requested.emit(int(folder['id']), -1))
-        footer.addWidget(up_button)
-        down_button = TransparentToolButton(FluentIcon.DOWN, self)
-        down_button.setIconSize(QSize(12, 12))
-        down_button.setFixedSize(24, 24)
-        down_button.setToolTip('下移计划')
-        down_button.clicked.connect(lambda: self.move_requested.emit(int(folder['id']), 1))
-        footer.addWidget(down_button)
         delete_button = TransparentToolButton(FluentIcon.DELETE, self)
         delete_button.setIconSize(QSize(12, 12))
         delete_button.setFixedSize(24, 24)
@@ -221,9 +218,28 @@ class PlanFolderDialog(MessageBoxBase):
 
 
 class PlanRow(QFrame):
-    move_requested = Signal(int, int)
     delete_requested = Signal(int)
     open_requested = Signal(object)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self._reelide)
+
+    def _reelide(self) -> None:
+        try:
+            title = getattr(self, '_title_label', None)
+            if title is not None:
+                # 标题紧贴徽标：先按行宽给标题一个上限，再把文本省略到该宽度。
+                limit = int(self.width() * 0.55) if self.width() else 0
+                if limit >= 80:
+                    title.setMaximumWidth(limit)
+                    title.setText(QFontMetrics(title.font()).elidedText(
+                        self._title_text, Qt.ElideRight, limit))
+            note = getattr(self, '_note_label', None)
+            if note is not None and note.width() > 80:
+                _elide_to_lines(note, self._note_text, note.width(), 2)
+        except RuntimeError:
+            pass
 
     def __init__(self, position: int, item, stats_text: str = '', parent=None):
         super().__init__(parent)
@@ -233,12 +249,13 @@ class PlanRow(QFrame):
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip('点击查看条目详情')
         self.setStyleSheet(surface_style('planRow', 10))
-        qconfig.themeChanged.connect(self._apply_theme)
+        connect_theme_weak(self)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 10, 14, 10)
         layout.setSpacing(12)
 
         index = CaptionLabel(f'{position:02d}', self)
+        self.index_label = index
         index.setFixedWidth(28)
         bold = index.font()
         bold.setBold(True)
@@ -247,60 +264,74 @@ class PlanRow(QFrame):
         layout.addWidget(index, 0, Qt.AlignVCenter)
 
         cover = QLabel(self)
-        cover.setFixedSize(58, 82)
+        cover.setFixedSize(66, 94)
         cover.setAlignment(Qt.AlignCenter)
-        cover.setPixmap(_cover_pixmap(item['cover_path'] or '', 58, 82, fill=True))
-        cover.setStyleSheet(f'background:{_cover_bg_color()}; border-radius:5px;')
+        cover.setPixmap(_cover_pixmap(item['cover_path'] or '', 66, 94, fill=True))
+        cover.setStyleSheet(f'background:{_cover_bg_color()}; border-radius:6px;')
         layout.addWidget(cover)
 
         info = QVBoxLayout()
         info.setSpacing(4)
         title = StrongBodyLabel('', self)
         metrics = QFontMetrics(title.font())
-        title.setText(metrics.elidedText(item['title'] or '', Qt.ElideRight, 620))
+        self._title_label = title
+        self._title_text = display_title(item['title'] or '')
+        title.setText(metrics.elidedText(self._title_text, Qt.ElideRight, 620))
         title.setToolTip(item['title'] or '')
-        info.addWidget(title)
-        source_row = QHBoxLayout()
-        source_row.setSpacing(6)
-        source = CaptionLabel(SOURCE_LABELS.get(item['source'], item['source'] or '计划'), self)
-        source.setTextColor('#5f6b7a', '#8d95a5')
-        source_row.addWidget(source)
-        source_row.addStretch(1)
-        info.addLayout(source_row)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        title_row.addWidget(title)
+        top_rank = rank_of(item['media_type'], item['subject_id'])
+        if top_rank:
+            badge = BadgeLabel('TOP250', self)
+            badge.setToolTip(f'豆瓣 Top250 第 {top_rank} 名')
+            title_row.addWidget(badge, 0, Qt.AlignVCenter)
+        title_row.addStretch(1)
+        info.addLayout(title_row)
+        source_text = SOURCE_LABELS.get(item['source'], item['source'] or '计划')
         if stats_text:
-            stats_label = CaptionLabel(stats_text, self)
-            stats_label.setTextColor('#5f6b7a', '#8d95a5')
-            info.addWidget(stats_label)
-        if item['note']:
+            meta_label = CaptionLabel(stats_text, self)
+            meta_label.setTextColor('#5f6b7a', '#8d95a5')
+            info.addWidget(meta_label)
+        read_comment = (item['read_comment'] or '').strip() if 'read_comment' in item.keys() else ''
+        note_text = item['note'] or read_comment or item_summary(item)
+        if note_text:
             note = CaptionLabel('', self)
-            note.setText(metrics.elidedText(item['note'], Qt.ElideRight, 620))
+            note.setWordWrap(True)
+            _elide_to_lines(note, note_text, 620, 2)
             note.setTextColor('#7a7466', '#c9c5bb')
+            self._note_label = note
+            self._note_text = note_text
             info.addWidget(note)
         info.addStretch(1)
+        footer = QHBoxLayout()
+        footer.setSpacing(4)
+        source_lbl = CaptionLabel(source_text, self)
+        source_lbl.setTextColor('#b07c20', '#e5b45f')
+        footer.addWidget(source_lbl)
+        delete_button = TransparentToolButton(FluentIcon.DELETE, self)
+        delete_button.setFixedSize(20, 20)
+        delete_button.setIconSize(QSize(12, 12))
+        delete_button.setToolTip('从计划中移除')
+        delete_button.clicked.connect(lambda: self.delete_requested.emit(int(item['id'])))
+        footer.addWidget(delete_button)
+        footer.addStretch(1)
+        info.addLayout(footer)
 
         info_row = QHBoxLayout()
         info_row.setSpacing(14)
-        info_row.addLayout(info)
+        info_row.addLayout(info, 1)
         if item['is_read']:
             stamp = ReadStamp(
                 item['media_type'], item['read_date'] or '', item['read_rating'] or 0, 92, self
             )
             info_row.addWidget(stamp, 0, Qt.AlignVCenter)
-        info_row.addStretch(1)
         layout.addLayout(info_row, 1)
 
-        up_button = PushButton('上移', self)
-        up_button.setFixedWidth(58)
-        up_button.clicked.connect(lambda: self.move_requested.emit(int(item['id']), -1))
-        layout.addWidget(up_button)
-        down_button = PushButton('下移', self)
-        down_button.setFixedWidth(58)
-        down_button.clicked.connect(lambda: self.move_requested.emit(int(item['id']), 1))
-        layout.addWidget(down_button)
-        delete_button = PushButton('删除', self)
-        delete_button.setFixedWidth(58)
-        delete_button.clicked.connect(lambda: self.delete_requested.emit(int(item['id'])))
-        layout.addWidget(delete_button)
+        QTimer.singleShot(0, self._reelide)
+
+    def set_position(self, position: int) -> None:
+        self.index_label.setText(f'{position:02d}')
 
     def _apply_theme(self, *_) -> None:
         self.setStyleSheet(surface_style('planRow', 10))
@@ -766,9 +797,10 @@ class PlanPage(QWidget):
         self._folder_generation = 0
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(32, 26, 32, 26)
+        root.setContentsMargins(20, 26, 20, 26)
         root.setSpacing(12)
         header = QHBoxLayout()
+        header.setContentsMargins(12, 0, 12, 0)
         title_box = QVBoxLayout()
         title_box.setSpacing(3)
         title_box.addWidget(TitleLabel('计划', self))
@@ -814,7 +846,7 @@ class PlanPage(QWidget):
         self.outer_container = QWidget()
         self.outer_container.setStyleSheet('background:transparent;')
         self.outer_layout = QVBoxLayout(self.outer_container)
-        self.outer_layout.setContentsMargins(0, 6, 0, 20)
+        self.outer_layout.setContentsMargins(0, 6, 16, 20)
         self.outer_layout.setSpacing(14)
         self.outer_layout.addStretch(1)
         self.outer_scroll.setWidget(self.outer_container)
@@ -825,13 +857,13 @@ class PlanPage(QWidget):
         page = QWidget(self)
         page.setStyleSheet('background:transparent;')
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(12, 0, 12, 0)
         layout.setSpacing(10)
         bar = QHBoxLayout()
         bar.setSpacing(8)
         self.back_button = TransparentToolButton(FluentIcon.LEFT_ARROW, page)
         self.back_button.setToolTip('返回计划列表')
-        self.back_button.clicked.connect(self.show_outer)
+        self.back_button.clicked.connect(self._on_back_clicked)
         bar.addWidget(self.back_button)
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
@@ -873,11 +905,14 @@ class PlanPage(QWidget):
         self.detail_container = QWidget()
         self.detail_container.setStyleSheet('background:transparent;')
         self.detail_layout = QVBoxLayout(self.detail_container)
-        self.detail_layout.setContentsMargins(0, 6, 0, 20)
+        self.detail_layout.setContentsMargins(0, 6, 16, 20)
         self.detail_layout.setSpacing(8)
         self.detail_layout.addStretch(1)
         self.detail_scroll.setWidget(self.detail_container)
         layout.addWidget(self.detail_scroll, 1)
+        self._drag = DragReorderController(
+            self.detail_container, self.detail_layout, self._on_items_reordered, self,
+            scroll_area=self.detail_scroll)
         return page
 
     def _clear_layout(self, layout) -> None:
@@ -904,7 +939,10 @@ class PlanPage(QWidget):
         self._build_outer_grid()
 
     def _build_outer_grid(self) -> None:
+        if getattr(self, '_folder_drag', None) is not None:
+            self._folder_drag.clear()
         self._clear_layout(self.outer_layout)
+        self._folder_cards = []
         # 停掉上一轮还在排队建卡的批次。
         self._folder_generation += 1
         self._folder_queue = []
@@ -915,19 +953,24 @@ class PlanPage(QWidget):
             info = CaptionLabel(
                 f'{"观影计划" if self.media_type == "movie" else "读书计划"} · '
                 f'共 {len(self._folders)} 个计划 · '
-                + _count_text(self.media_type, total_read, total_items),
+                + _count_text(self.media_type, total_read, total_items)
+                + ' · 拖拽卡片可调整顺序',
                 self.outer_container,
             )
             info.setTextColor('#5f6b7a', '#8d95a5')
+            info.setContentsMargins(12, 0, 12, 0)
             self.outer_layout.addWidget(info)
             grid = QWidget(self.outer_container)
             grid.setStyleSheet('background:transparent;')
             flow = FlowLayout(grid, needAni=False, isTight=False)
-            flow.setContentsMargins(0, 0, 0, 0)
+            flow.setContentsMargins(12, 4, 12, 4)
             flow.setHorizontalSpacing(14)
             flow.setVerticalSpacing(14)
             self._folder_flow = flow
             self._folder_parent = grid
+            self._folder_drag = DragReorderController(
+                grid, flow, self._on_folders_reordered, self,
+                scroll_area=self.outer_scroll, mode='flow')
             # 计划卡片带封面合成，全部同步建完会卡住页面切换，这里分批建。
             self._folder_queue = list(self._folders)
             self._pump_folders()
@@ -953,13 +996,18 @@ class PlanPage(QWidget):
             folder = self._folder_queue.pop(0)
             card = PlanFolderCard(folder, self._folder_parent)
             card.open_requested.connect(self.show_detail)
-            card.move_requested.connect(self.move_folder)
             card.delete_requested.connect(self.delete_folder)
             self._folder_flow.addWidget(card)
+            self._folder_cards.append(card)
             budget -= 1
         if self._folder_queue:
             QTimer.singleShot(
                 0, lambda: self._folder_generation == generation and self._pump_folders())
+        else:
+            drag = getattr(self, '_folder_drag', None)
+            if drag is not None:
+                drag.set_rows([(card, int(card.folder['id']))
+                               for card in self._folder_cards])
 
     def _build_detail(self) -> None:
         self.rows = []
@@ -971,12 +1019,14 @@ class PlanPage(QWidget):
         total = int(folder['item_count'] or 0)
         read = min(total, int(folder['read_count'] or 0))
         meta = (_count_text(self.media_type, read, total)
-                + (f' · {note}' if note else ''))
+                + (f' · {note}' if note else '')
+                + ' · 拖拽条目可调整顺序')
         self.detail_title.setText(folder['title'])
         self.detail_meta.setText(meta)
         self.detail_progress.setRange(0, max(1, total))
         self.detail_progress.setValue(read)
         self.detail_progress.setVisible(total > 0)
+        self._drag.clear()
         self._clear_layout(self.detail_layout)
         items = self.db.list_plan_items(self.media_type, int(folder['id']))
         if not items:
@@ -985,11 +1035,13 @@ class PlanPage(QWidget):
             empty.setAlignment(Qt.AlignCenter)
             empty.setStyleSheet('color:#8d95a5; padding:60px 0;')
             self.detail_layout.addWidget(empty)
+            self._drag.clear()
         else:
             word_counts = self.db.word_count_map('book', include_items=True)
             movie_intros = self.db.intro_map('movie')
             existing = {(r['media_type'], str(r['subject_id']))
                         for r in self.db.list_all_records()}
+            drag_rows = []
             for position, item in enumerate(items, 1):
                 stats = ''
                 if item['media_type'] == 'book':
@@ -1003,8 +1055,12 @@ class PlanPage(QWidget):
                     )
                 else:
                     stats = ''
+                if not int(item['read_rating'] or 0):
+                    douban_score = community_rating(item['media_type'], item['subject_id'])
+                    if douban_score > 0:
+                        stats = (f'{stats} · 豆瓣 {douban_score:.1f}' if stats
+                                 else f'豆瓣 {douban_score:.1f}')
                 row = PlanRow(position, item, stats, self.detail_container)
-                row.move_requested.connect(self.move_item)
                 row.delete_requested.connect(self.delete_item)
                 row.open_requested.connect(self.open_item)
                 if (item['media_type'], str(item['subject_id'])) in existing:
@@ -1013,8 +1069,54 @@ class PlanPage(QWidget):
                     row.setToolTip('点击查看条目详情')
                 self.detail_layout.addWidget(row)
                 self.rows.append(row)
+                drag_rows.append((row, int(item['id'])))
+            self._drag.set_rows(drag_rows)
+            self._drag.set_enabled(True)
         self.detail_layout.addStretch(1)
         self.detail_scroll.verticalScrollBar().setValue(0)
+
+    def _on_items_reordered(self, keys) -> None:
+        self.db.reorder_plan_items(keys)
+        mapping = {key: widget for widget, key in self._drag.rows}
+        ordered = [(mapping[key], key) for key in keys if key in mapping]
+        if not ordered:
+            return
+        self.detail_container.setUpdatesEnabled(False)
+        try:
+            for index, (widget, _key) in enumerate(ordered, 1):
+                self.detail_layout.insertWidget(index - 1, widget)
+                if isinstance(widget, PlanRow):
+                    widget.set_position(index)
+            self._drag.set_rows(ordered)
+        finally:
+            self.detail_container.setUpdatesEnabled(True)
+            self.detail_container.update()
+
+    def _on_folders_reordered(self, keys) -> None:
+        self.db.reorder_plan_folders(keys)
+        cards = {int(card.folder['id']): card for card in self._folder_cards}
+        ordered = [cards[key] for key in keys if key in cards]
+        if not ordered or self._folder_flow is None:
+            return
+        parent = self._folder_flow.parentWidget()
+        if parent is not None:
+            parent.setUpdatesEnabled(False)
+        try:
+            for card in self._folder_cards:
+                self._folder_flow.removeWidget(card)
+            for card in ordered:
+                self._folder_flow.addWidget(card)
+            self._folder_cards = ordered
+            order = {key: index for index, key in enumerate(keys)}
+            self._folders.sort(key=lambda row: order.get(int(row['id']), 1 << 30))
+            self._folder_flow.invalidate()
+            self._folder_flow.setGeometry(self._folder_flow.geometry())
+            self._folder_drag.set_rows(
+                [(card, int(card.folder['id'])) for card in ordered])
+        finally:
+            if parent is not None:
+                parent.setUpdatesEnabled(True)
+                parent.update()
 
     def refresh(self) -> None:
         self._dirty = False
@@ -1047,6 +1149,10 @@ class PlanPage(QWidget):
         self._current_folder_id = int(folder_id)
         self._build_detail()
         self.stack.setCurrentWidget(self.detail_page)
+
+    def _on_back_clicked(self) -> None:
+        self.show_outer()
+        self.refresh()
 
     def show_outer(self) -> None:
         self.stack.setCurrentWidget(self.outer_page)
@@ -1103,20 +1209,6 @@ class PlanPage(QWidget):
         dialog = AddDoulistDialog(self.db, self.media_type, int(folder['id']), self.window())
         if dialog.exec():
             self.refresh()
-
-    def move_folder(self, folder_id: int, offset: int) -> None:
-        if not self.db.move_plan_folder(folder_id, offset):
-            return
-        scroll_value = self.outer_scroll.verticalScrollBar().value()
-        self.refresh()
-        self.outer_scroll.verticalScrollBar().setValue(scroll_value)
-
-    def move_item(self, item_id: int, offset: int) -> None:
-        if not self.db.move_plan_item(item_id, offset):
-            return
-        scroll_value = self.detail_scroll.verticalScrollBar().value()
-        self._build_detail()
-        self.detail_scroll.verticalScrollBar().setValue(scroll_value)
 
     def export_png(self) -> None:
         folder = self._current_folder()

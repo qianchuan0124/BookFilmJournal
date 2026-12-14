@@ -12,9 +12,12 @@ from qfluentwidgets import (
     CardWidget, FluentIcon, TransparentToolButton, ToolTipFilter, isDarkTheme, qconfig,
 )
 
+from app.top250 import rank_of
+from app.ui.badges import BadgeLabel
+from app.ui.formatting import display_title
 from app.config import CACHE_DIR, MEDIA_LABELS, ROOT
 from app.cover_sync import is_custom_cover
-from app.media_meta import book_stats_text_full, movie_stats_text
+from app.media_meta import book_stats_text_full, community_rating, movie_stats_text
 
 
 def _elide_to_lines(label, text: str, width: int, max_lines: int, wrap=None) -> str:
@@ -348,6 +351,12 @@ class RecordCard(CardWidget):
         self._notes_action_mode = False
         self.setObjectName('recordCard')
         self.comment = record['comment'] or ''
+        self.summary = ''
+        # 没有个人短评时，看完/看完的记录同样用豆瓣简介兜底。
+        try:
+            self.summary = (record['summary'] or '').strip()
+        except (IndexError, KeyError):
+            self.summary = ''
         self.setMinimumWidth(340)
         self.setFixedHeight(self.CARD_H)
         self.setBorderRadius(12)
@@ -383,9 +392,19 @@ class RecordCard(CardWidget):
         title = _text_label(self, '', 15, QFont.Weight.DemiBold, 'title')
         title.setMinimumWidth(40)
         self.title_label = title
-        self.title_text = re.sub(r'\s+', ' ', record['title'] or '').strip()
+        self.title_text = display_title(record['title'] or '')
         title.setToolTip(record['title'] or '')
         top.addWidget(title, 1)
+        self._top_row = top
+
+        top_rank = rank_of(record['media_type'], record['subject_id'])
+        if top_rank:
+            top_badge = BadgeLabel('TOP250', self)
+            top_badge.setToolTip(f'豆瓣 Top250 第 {top_rank} 名')
+            self.top_badge = top_badge
+            top.addWidget(top_badge, 0, Qt.AlignVCenter)
+        else:
+            self.top_badge = None
 
         local = _text_label(self, '本地', size=11, tone='gold')
         local.setToolTip('本地修改过的评分/短评/日期，同步时不会覆盖')
@@ -398,17 +417,14 @@ class RecordCard(CardWidget):
 
         date_text = self._short_date(record['effective_date'] or record['marked_date'])
         date_label = _text_label(self, date_text, size=11)
+        date_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.date_label = date_label
         top.addWidget(date_label)
         body.addLayout(top)
 
         meta = QHBoxLayout()
         meta.setSpacing(8)
-        stars = int(record['rating'] or 0)
-        star_label = _text_label(
-            self, '★' * stars + '☆' * (5 - stars) if stars else '未评分',
-            size=12, tone='gold',
-        )
+        star_label = _text_label(self, self._rating_text(record), size=12, tone='gold')
         self.star_label = star_label
         meta.addWidget(star_label)
 
@@ -430,7 +446,6 @@ class RecordCard(CardWidget):
         comment_label.setWordWrap(True)
         comment_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.comment_text = re.sub(r'\s+', ' ', self.comment).strip()
-        comment_label.setToolTip(self.comment)
         self.comment_label = comment_label
         body.addWidget(comment_label, 1)
 
@@ -502,6 +517,16 @@ class RecordCard(CardWidget):
         return text or '未设置'
 
     @staticmethod
+    def _rating_text(record) -> str:
+        stars = int(record['rating'] or 0)
+        if stars:
+            return '★' * stars + '☆' * (5 - stars)
+        score = community_rating(record['media_type'], record['subject_id'])
+        if score > 0:
+            return f'豆瓣 {score:.1f}'
+        return '未评分'
+
+    @staticmethod
     def _stats_text(record) -> str:
         if record['media_type'] == 'book':
             return book_stats_text_full(record['subject_id'], int(record['word_count'] or 0))
@@ -513,10 +538,18 @@ class RecordCard(CardWidget):
 
     def _relayout_texts(self) -> None:
         w = self._text_width()
-        title_w = max(80, w - (self.date_label.sizeHint().width() + (38 if self.local_label.isVisible() else 8)))
+        reserved = self.date_label.sizeHint().width() + 8
+        if self.local_label.isVisible():
+            reserved += 38
+        if self.top_badge is not None and self.top_badge.isVisible():
+            reserved += self.top_badge.sizeHint().width() + 6
+        title_w = max(80, w - reserved)
         self.title_label.ensurePolished()
         fm_title = QFontMetrics(self.title_label.font())
-        elided_title = fm_title.elidedText(self.title_text, Qt.ElideRight, title_w)
+        actual = self.title_label.width()
+        if actual > 20:
+            title_w = actual
+        elided_title = fm_title.elidedText(self.title_text, Qt.ElideRight, max(40, title_w))
         if not self.highlight:
             self.title_label.setTextFormat(Qt.PlainText)
             self.title_label.setText(elided_title)
@@ -535,6 +568,11 @@ class RecordCard(CardWidget):
                     wrap=lambda chunk: _highlight_html(chunk, self.highlight),
                 )
                 self.comment_label.setText(_highlight_html(elided, self.highlight))
+        elif self.summary:
+            # 想读/想看没有个人短评，用豆瓣简介填这一格，便于判断要不要看。
+            self.comment_label.setTextFormat(Qt.PlainText)
+            _elide_to_lines(self.comment_label, self.summary, w, 3)
+            self.comment_label.setVisible(True)
         else:
             self.comment_label.setTextFormat(Qt.PlainText)
             self.comment_label.setText('暂无短评，点击查看详情或补写感想')
@@ -613,20 +651,29 @@ class RecordCard(CardWidget):
         old_cover = self.record['cover_path'] or ''
         self.record = record
         self.comment = record['comment'] or ''
+        try:
+            self.summary = (record['summary'] or '').strip()
+        except (IndexError, KeyError):
+            self.summary = ''
         if note_count is not None:
             self.note_count = int(note_count or 0)
             self.note_label.setText(f'{self.note_count} 条笔记' if self.note_count > 0 else '')
             self.note_label.setVisible(self.note_count > 0)
         if force_cover or (record['cover_path'] or '') != old_cover:
             self._request_cover(record['cover_path'] or '')
-        self.title_text = re.sub(r'\s+', ' ', record['title'] or '').strip()
+        self.title_text = display_title(record['title'] or '')
         self.title_label.setToolTip(record['title'] or '')
         self.stats_label.setText(self._stats_text(record))
         self.stats_label.setToolTip(record['book_file'] or '')
-        stars = int(record['rating'] or 0)
-        self.star_label.setText(
-            '★' * stars + '☆' * (5 - stars) if stars else '未评分'
-        )
+        self.star_label.setText(self._rating_text(record))
+        top_rank = rank_of(record['media_type'], record['subject_id'])
+        if top_rank and self.top_badge is None:
+            self.top_badge = BadgeLabel('TOP250', self)
+            self._top_row.insertWidget(1, self.top_badge, 0, Qt.AlignVCenter)
+        if self.top_badge is not None:
+            self.top_badge.setVisible(bool(top_rank))
+            self.top_badge.setToolTip(
+                f'豆瓣 Top250 第 {top_rank} 名' if top_rank else '')
         self.date_label.setText(
             self._short_date(record['effective_date'] or record['marked_date'])
         )
@@ -642,7 +689,6 @@ class RecordCard(CardWidget):
             type_text = MEDIA_LABELS[record['media_type']]
         self.type_label.setText(type_text)
         self.comment_text = re.sub(r'\s+', ' ', self.comment).strip()
-        self.comment_label.setToolTip(self.comment)
         self.set_highlight(highlight)
 
     def _sync_height(self) -> None:

@@ -16,9 +16,9 @@ from typing import Optional
 from app.config import MEDIA_LABELS, REPORTS_DIR, ROOT
 from app.db import Database
 from app.media_meta import (
-    book_category, display_title, dot_date, e, format_book_stats, format_movie_stats,
-    load_book_meta, manual_movie_duration, movie_duration, parse_duration,
-    parse_genres, parse_pages, parse_year, short, stars,
+    book_category, community_rating, display_title, dot_date, e, format_book_stats,
+    format_movie_stats, load_book_meta, manual_movie_duration, movie_duration,
+    parse_duration, parse_genres, parse_pages, parse_year, short, stars,
 )
 from app.poster_wall import generate_poster_wall
 from app.profile import avatar_data_uri, effective_avatar, effective_name
@@ -227,14 +227,21 @@ def _render_kpis(items: list[ReportItem], media_type: str, scope: str) -> str:
 def _render_top5(items: list[ReportItem], media_type: str, report_dir: Path) -> str:
     rows = []
     for rank, item in enumerate(items[:5], 1):
-        meta_parts = [dot_date(item.date)]
+        meta_parts = []
+        if item.year:
+            meta_parts.append(str(item.year))
+        tags_text = ' / '.join(t for t in item.tags[:3] if t)
+        if tags_text:
+            meta_parts.append(tags_text)
         if media_type == 'book':
             meta_parts.append(format_book_stats(item.pages, item.word_count))
         elif media_type == 'movie':
             meta_parts.append(format_movie_stats(item.duration))
-        if item.comment:
-            meta_parts.append(short(item.comment, 42))
-        meta = ' · '.join(meta_parts)
+        douban_score = community_rating(media_type, item.subject_id)
+        if douban_score > 0:
+            meta_parts.append(f'豆瓣 {douban_score:.1f}')
+        meta_parts.append(dot_date(item.date))
+        meta = ' · '.join(part for part in meta_parts if part)
         cover = _cover_src(item, report_dir)
         rows.append(f'''        <div class="top-row">
           <span class="rank">{rank:02d}</span>
@@ -397,7 +404,7 @@ def _render_quotes(items: list[ReportItem]) -> str:
         [item for item in items if _comment_length(item.comment) > 0],
         key=lambda x: (_comment_length(x.comment), x.rating, x.date),
         reverse=True,
-    )[:5]
+    )[:6]
     if not quotes:
         return '<p class="panel-empty">还没有短评。</p>'
     cards = ''.join(
