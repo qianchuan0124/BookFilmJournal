@@ -8,7 +8,7 @@ from pathlib import Path
 from app import top250
 from app.cloud_sync import _capture_intro_rating, _restore_intro_rating
 from app.db import Database
-from app.ui.formatting import display_title
+from app.ui.formatting import display_title, item_summary
 
 
 class FormattingTests(unittest.TestCase):
@@ -108,6 +108,39 @@ class SummaryAndOrderTests(unittest.TestCase):
                 "SELECT community_rating FROM movie_meta WHERE subject_id='1'").fetchone()[0]
         self.assertEqual(summary, '本机简介')
         self.assertAlmostEqual(float(score), 9.1, places=1)
+
+    def test_doulist_and_plan_items_fallback_to_record_summary(self) -> None:
+        self.db.set_record_summary('movie', '1', '来自记录的简介')
+        doulist_id = self.db.upsert_doulist('movie', 'd1', '我的豆列', '', 1, 'created')
+        self.db.replace_doulist_items(doulist_id, [
+            {'media_type': 'movie', 'subject_id': '1', 'title': '示例电影', 'summary': ''},
+        ])
+        folder_id = self.db.add_plan_folder('movie', '待看')
+        self.db.add_plan_item({'subject_id': '1', 'title': '示例电影', 'summary': ''}, folder_id)
+
+        d_items = self.db.doulist_items(doulist_id)
+        p_items = self.db.list_plan_items('movie', folder_id)
+        self.assertEqual(item_summary(d_items[0]), '来自记录的简介')
+        self.assertEqual(item_summary(p_items[0]), '来自记录的简介')
+
+    def test_reconcile_summaries_syncs_across_plan_doulist_and_records(self) -> None:
+        doulist_id = self.db.upsert_doulist('movie', 'd2', '我的豆列2', '', 1, 'created')
+        self.db.replace_doulist_items(doulist_id, [
+            {'media_type': 'movie', 'subject_id': '30167974', 'title': '浪客剑心 最终章 人诛篇', 'summary': ''},
+        ])
+        folder_id = self.db.add_plan_folder('movie', '待看2')
+        self.db.add_plan_item(
+            {'subject_id': '30167974', 'title': '浪客剑心 最终章 人诛篇'},
+            folder_id,
+        )
+        with self.db._connect() as conn:
+            conn.execute(
+                "UPDATE plan_items SET summary='来自计划表的265字完整简介' WHERE subject_id='30167974'"
+            )
+        updated = self.db.reconcile_summaries()
+        self.assertGreaterEqual(updated, 1)
+        d_items = self.db.doulist_items(doulist_id)
+        self.assertEqual(item_summary(d_items[0]), '来自计划表的265字完整简介')
 
 
 if __name__ == '__main__':

@@ -11,8 +11,11 @@ def display_title(title: str) -> str:
 
 
 def item_summary(item) -> str:
-    """豆列/计划条目没有个人短评或说明时，回退到豆瓣简介。"""
-    try:
-        return (item['summary'] or '').strip()
-    except (IndexError, KeyError):
-        return ''
+    """豆列/计划条目没有个人短评或说明时，回退到豆瓣简介（及关联记录简介）。"""
+    keys = item.keys() if hasattr(item, 'keys') else ()
+    for key in ('summary', 'read_summary'):
+        if key in keys:
+            text = (item[key] or '').strip()
+            if text:
+                return text
+    return ''

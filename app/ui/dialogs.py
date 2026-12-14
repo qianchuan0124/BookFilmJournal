@@ -1032,6 +1032,7 @@ class ItemDetailDialog(MessageBoxBase):
         # 豆列/计划条目的 intro 是「上映日期/演员」这类元信息，剧情简介在 summary；
         # 列表里显示的也是 summary，这里保持同一段文本，避免外外/详情不一致。
         intro_text = (self.data.get('summary') or '').strip() \
+            or (self.data.get('read_summary') or '').strip() \
             or (self.data.get('intro') or '').strip()
         self.intro_label.setText(intro_text or '豆瓣上暂无简介。')
         holder_layout.addWidget(self.intro_label)

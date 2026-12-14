@@ -487,6 +487,7 @@ class Database:
                 conn.execute('UPDATE plan_items SET folder_id=? WHERE media_type=? AND folder_id=0',
                              (folder_id, row['media_type']))
             conn.executescript(INDEXES)
+            self.reconcile_summaries(conn)
 
     def upsert_records(self, records: Iterable[dict], mode: str = 'full') -> dict:
         if mode not in ('full', 'incremental_add', 'incremental_sync'):
@@ -1718,6 +1719,38 @@ class Database:
                 updated += cur.rowcount
         return updated
 
+    def reconcile_summaries(self, conn: Optional[sqlite3.Connection] = None) -> int:
+        """按 (media_type, subject_id) 在记录/豆列/计划三张表之间互相补齐最长的简介。"""
+        if conn is None:
+            with self._connect() as own_conn:
+                return self.reconcile_summaries(own_conn)
+        specs = (
+            ('records', "deleted_at=''"),
+            ('doulist_items', ''),
+            ('plan_items', "deleted_at=''"),
+        )
+        best: dict[tuple[str, str], str] = {}
+        for table, extra in specs:
+            where = "TRIM(summary)<>''" + (f' AND {extra}' if extra else '')
+            for row in conn.execute(f'SELECT media_type, subject_id, summary FROM {table} WHERE {where}'):
+                key = (str(row[0]), str(row[1]))
+                text = str(row[2] or '').strip()
+                if len(text) > len(best.get(key, '')):
+                    best[key] = text
+        if not best:
+            return 0
+        updated = 0
+        for table, extra in specs:
+            where = "(TRIM(summary)='' OR LENGTH(TRIM(summary))<?)"
+            if extra:
+                where += f' AND {extra}'
+            cur = conn.executemany(
+                f'UPDATE {table} SET summary=? WHERE media_type=? AND subject_id=? AND {where}',
+                [(text, mt, sid, len(text)) for (mt, sid), text in best.items()],
+            )
+            updated += max(0, int(cur.rowcount or 0))
+        return updated
+
     def short_summary_subjects(self, max_len: int = 120) -> list[tuple[str, str]]:
         """已有简介但明显偏短的条目（多为上次抓到页面摘要截断），需要重抓补全。"""
         with self._connect() as conn:
@@ -2051,7 +2084,15 @@ class Database:
                     CASE WHEN r.id IS NULL THEN 0 ELSE 1 END AS is_read,
                     COALESCE(NULLIF(r.effective_date, ''), r.marked_date) AS read_date,
                     r.rating AS read_rating,
-                    COALESCE(r.comment, '') AS read_comment
+                    COALESCE(r.comment, '') AS read_comment,
+                    COALESCE(
+                        NULLIF(TRIM(r.summary), ''),
+                        (SELECT r2.summary FROM records r2
+                         WHERE r2.media_type=i.media_type AND r2.subject_id=i.subject_id
+                           AND r2.deleted_at='' AND TRIM(r2.summary)<>''
+                         ORDER BY r2.id DESC LIMIT 1),
+                        ''
+                    ) AS read_summary
                 FROM doulist_items i
                 LEFT JOIN records r ON r.media_type=i.media_type
                     AND r.subject_id=i.subject_id AND r.status='done'
@@ -2421,7 +2462,15 @@ class Database:
                 CASE WHEN r.id IS NULL THEN 0 ELSE 1 END AS is_read,
                 COALESCE(NULLIF(r.effective_date, ''), r.marked_date) AS read_date,
                 r.rating AS read_rating,
-                COALESCE(r.comment, '') AS read_comment
+                COALESCE(r.comment, '') AS read_comment,
+                COALESCE(
+                    NULLIF(TRIM(r.summary), ''),
+                    (SELECT r2.summary FROM records r2
+                     WHERE r2.media_type=i.media_type AND r2.subject_id=i.subject_id
+                       AND r2.deleted_at='' AND TRIM(r2.summary)<>''
+                     ORDER BY r2.id DESC LIMIT 1),
+                    ''
+                ) AS read_summary
             FROM plan_items i
             JOIN plan_folders f ON f.id=i.folder_id AND f.deleted_at=''
             LEFT JOIN records r ON r.media_type=i.media_type

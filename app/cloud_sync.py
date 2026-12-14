@@ -1617,6 +1617,7 @@ def restore_snapshot(db, manifest: Optional[dict] = None) -> dict:
 
     db._init_schema()
     _restore_intro_rating(db, local_intro_rating)
+    db.reconcile_summaries()
     _restore_local_only_tables(db, local_backup)
     for key, value in preserved.items():
         if value:
