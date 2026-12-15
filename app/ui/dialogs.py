@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QModelIndex, QPoint, QRectF, QSize, QThread, Qt, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QFontMetrics, QPainter, QPixmap
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QFontMetrics, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QHeaderView, QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate,
@@ -1136,38 +1136,43 @@ class _Top250Table(QTableWidget):
         super().__init__(parent)
         self.setMouseTracking(True)
         self._hover_row = -1
+        self._hover_link_row = -1
 
     def _row_url(self, row: int) -> str:
         item = self.item(row, 3)
         return str(item.data(Qt.UserRole) or '') if item is not None else ''
 
-    def _set_hover_row(self, row: int) -> None:
-        if row == self._hover_row:
-            return
-        if self._hover_row >= 0:
-            item = self.item(self._hover_row, 3)
-            if item is not None:
-                font = item.font()
-                font.setUnderline(False)
-                item.setFont(font)
-        self._hover_row = row
-        if row >= 0:
-            item = self.item(row, 3)
-            if item is not None:
-                font = item.font()
-                font.setUnderline(True)
-                item.setFont(font)
+    def _set_hover_row(self, row: int, on_link: bool) -> None:
+        if row != self._hover_row:
+            self._hover_row = row
+            self.viewport().update()
+        link_row = row if on_link else -1
+        if link_row != self._hover_link_row:
+            if self._hover_link_row >= 0:
+                item = self.item(self._hover_link_row, 3)
+                if item is not None:
+                    font = item.font()
+                    font.setUnderline(False)
+                    item.setFont(font)
+            self._hover_link_row = link_row
+            if link_row >= 0:
+                item = self.item(link_row, 3)
+                if item is not None:
+                    font = item.font()
+                    font.setUnderline(True)
+                    item.setFont(font)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         index = self.indexAt(event.position().toPoint())
-        on_link = index.isValid() and index.column() == 3 and bool(self._row_url(index.row()))
+        row = index.row() if index.isValid() else -1
+        on_link = index.isValid() and index.column() == 3 and bool(self._row_url(row))
         self.viewport().setCursor(Qt.PointingHandCursor if on_link else Qt.ArrowCursor)
-        self._set_hover_row(index.row() if on_link else -1)
+        self._set_hover_row(row, on_link)
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         self.viewport().setCursor(Qt.ArrowCursor)
-        self._set_hover_row(-1)
+        self._set_hover_row(-1, False)
         super().leaveEvent(event)
 
 
@@ -1183,13 +1188,34 @@ class _Top250RefreshWorker(QThread):
         self.finished_refresh.emit(ok)
 
 
-class _Top250NameDelegate(QStyledItemDelegate):
+class _Top250CellDelegate(QStyledItemDelegate):
+    """整行悬停底色绘制，解决 QTableWidget QSS 下 item:hover 只高亮单格的问题。"""
+
+    def paint(self, painter: QPainter, option, index: QModelIndex) -> None:
+        table = self.parent()
+        if (table is not None
+                and getattr(table, '_hover_row', -1) == index.row()
+                and not (option.state & QStyle.State_Selected)
+                and (index.flags() & Qt.ItemIsEnabled)):
+            painter.save()
+            painter.fillRect(
+                option.rect,
+                QColor('#2f3239') if isDarkTheme() else QColor('#f7f2e7'),
+            )
+            painter.restore()
+        super().paint(painter, option, index)
+
+
+class _Top250NameDelegate(_Top250CellDelegate):
     """用轻量自绘替代 250 个 QWidget 子控件，避免弹窗打开卡顿。"""
 
     def __init__(self, parent=None, media_type: str = 'movie', link_color: str = '#a06613'):
         super().__init__(parent)
         self._media_type = media_type
         self._link_color = link_color
+
+    def set_media_type(self, media_type: str) -> None:
+        self._media_type = 'book' if media_type == 'book' else 'movie'
 
     def paint(self, painter: QPainter, option, index: QModelIndex) -> None:
         super().paint(painter, option, index)
@@ -1198,6 +1224,7 @@ class _Top250NameDelegate(QStyledItemDelegate):
             return
         status = str(index.data(Qt.UserRole + 1) or '')
         highlighted = bool(index.data(Qt.UserRole + 2))
+        query = str(index.data(Qt.UserRole + 3) or '')
 
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing, True)
@@ -1224,6 +1251,24 @@ class _Top250NameDelegate(QStyledItemDelegate):
         elided = fm.elidedText(title, Qt.ElideRight, avail)
         text_w = fm.horizontalAdvance(elided)
 
+        if query:
+            lower_elided = elided.lower()
+            lower_q = query.lower()
+            start = 0
+            hi_fill = QColor(229, 180, 95, 72) if isDarkTheme() else QColor(201, 138, 34, 56)
+            text_top = rect.center().y() - fm.height() / 2.0 - 1.0
+            while True:
+                idx = lower_elided.find(lower_q, start)
+                if idx < 0:
+                    break
+                x0 = rect.left() + fm.horizontalAdvance(elided[:idx])
+                w = fm.horizontalAdvance(elided[idx:idx + len(lower_q)])
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(hi_fill)
+                painter.drawRoundedRect(
+                    QRectF(x0 - 1.0, text_top, w + 2.0, fm.height() + 2.0), 3.0, 3.0)
+                start = idx + len(lower_q)
+
         fg_color = QColor(self._link_color) if highlighted else QColor(
             '#e8eaed' if isDarkTheme() else '#1c1917')
         painter.setPen(fg_color)
@@ -1248,14 +1293,46 @@ class _Top250NameDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class _Top250TableCard(QFrame):
+    """带圆角表头底色的表格容器，避免垂直滚动条上方表头右侧留白。"""
+
+    def __init__(self, parent=None, header_height: int = 36):
+        super().__init__(parent)
+        self._header_height = header_height
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        from PySide6.QtGui import QPainterPath
+
+        dark = isDarkTheme()
+        card_bg = QColor(255, 255, 255, 6) if dark else QColor('#fdfcf9')
+        header_bg = QColor('#282a30') if dark else QColor('#f6f1e6')
+        border = QColor(255, 255, 255, 20) if dark else QColor(28, 25, 23, 23)
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 10.0, 10.0)
+        painter.save()
+        painter.setClipPath(clip)
+        painter.fillRect(rect, card_bg)
+        painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(),
+                                float(self._header_height + 1)), header_bg)
+        painter.restore()
+        painter.setPen(QPen(border, 1))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(rect, 10.0, 10.0)
+
+
 class Top250Dialog(MessageBoxBase):
     """当前缓存的豆瓣 Top250 榜单（按影视 / 图书分开展示）。"""
 
-    COLUMNS = ('排名', '名称', '评分', '豆瓣链接')
+    COLUMNS = ('排名', '名称', '评分', '操作')
 
     def __init__(self, parent=None, media_type: str = 'movie',
                  subject_id: str = '', db: Database = None):
         super().__init__(parent)
+        from app.ui.segmented import SegmentedSwitch
         self.media_type = 'book' if media_type == 'book' else 'movie'
         self._subject_id = str(subject_id or '')
         if db is None:
@@ -1265,7 +1342,7 @@ class Top250Dialog(MessageBoxBase):
         self._auto_refreshed = False
         self._record_changed = False
         self._status = self._load_status(db, self.media_type)
-        self.widget.setMinimumSize(760, 580)
+        self.widget.setMinimumSize(780, 620)
         # 亮色模式跟主窗口一致的暖纸底色，暗色用深炭底
         bg = '#202020' if isDarkTheme() else '#f3efe6'
         self.widget.setStyleSheet(
@@ -1275,25 +1352,54 @@ class Top250Dialog(MessageBoxBase):
         self.cancelButton.setText('关闭')
         self.viewLayout.setSpacing(10)
 
-        label = '图书 Top250' if self.media_type == 'book' else '影视 Top250'
         header_row = QHBoxLayout()
         header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(10)
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
-        title_box.addWidget(SubtitleLabel(f'豆瓣 {label}', self))
-        hint = CaptionLabel(
-            '榜单每 7 天自动更新；双击已记录条目可查看详情，点「豆瓣链接」在浏览器打开。',
-            self,
-        )
-        hint.setTextColor('#5f6b7a', '#b9b5aa')
-        title_box.addWidget(hint)
+        title_box.addWidget(SubtitleLabel('豆瓣 Top250', self))
+        self.progress_label = CaptionLabel('', self)
+        self.progress_label.setTextColor('#5f6b7a', '#b9b5aa')
+        title_box.addWidget(self.progress_label)
         header_row.addLayout(title_box, 1)
+
+        self.type_switch = SegmentedSwitch(
+            '影视', '图书', 'movie', 'book', 132, 'top250TypeSwitch', self)
+        if self.media_type == 'book':
+            self.type_switch.second_button.setChecked(True)
+        else:
+            self.type_switch.first_button.setChecked(True)
+        self.type_switch.changed.connect(self._on_type_changed)
+        header_row.addWidget(self.type_switch, 0, Qt.AlignVCenter)
+
         self.refresh_btn = PushButton(FluentIcon.SYNC, '立即刷新', self)
         self.refresh_btn.clicked.connect(self._start_refresh)
         header_row.addWidget(self.refresh_btn, 0, Qt.AlignVCenter)
         self.viewLayout.addLayout(header_row)
 
-        self.table = _Top250Table(self)
+        filter_row = QHBoxLayout()
+        filter_row.setContentsMargins(0, 0, 0, 0)
+        filter_row.setSpacing(8)
+        self.search_edit = LineEdit(self)
+        self.search_edit.setPlaceholderText('搜索片名 / 书名…')
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(self._populate)
+        filter_row.addWidget(self.search_edit, 1)
+
+        self.status_combo = ComboBox(self)
+        self.status_combo.setFixedWidth(120)
+        self._sync_status_combo_labels()
+        self.status_combo.currentIndexChanged.connect(self._populate)
+        filter_row.addWidget(self.status_combo)
+        self.viewLayout.addLayout(filter_row)
+
+        table_card = _Top250TableCard(self, header_height=36)
+        table_card.setObjectName('top250TableCard')
+        card_layout = QVBoxLayout(table_card)
+        card_layout.setContentsMargins(1, 1, 1, 1)
+        card_layout.setSpacing(0)
+
+        self.table = _Top250Table(table_card)
         self.table.setColumnCount(len(self.COLUMNS))
         self.table.setHorizontalHeaderLabels(list(self.COLUMNS))
         self.table.verticalHeader().setVisible(False)
@@ -1307,9 +1413,9 @@ class Top250Dialog(MessageBoxBase):
         self.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
         if isDarkTheme():
             text_color = '#e8eaed'
-            header_bg = '#2c2c2c'
+            header_bg = '#282a30'
             row_sep = 'rgba(255,255,255,0.04)'
-            hover_bg = '#313131'
+            hover_bg = '#2f3239'
             sel_bg = '#3c3528'
             sel_fg = '#f8fafc'
             scroll_handle = 'rgba(255,255,255,0.18)'
@@ -1317,8 +1423,8 @@ class Top250Dialog(MessageBoxBase):
             link_color = '#e5b45f'
         else:
             text_color = '#1c1917'
-            header_bg = '#fbf8f1'
-            row_sep = 'rgba(28,25,23,0.07)'
+            header_bg = '#f6f1e6'
+            row_sep = 'rgba(28,25,23,0.06)'
             hover_bg = '#f7f2e7'
             sel_bg = '#f0e6d0'
             sel_fg = '#1c1917'
@@ -1338,7 +1444,6 @@ class Top250Dialog(MessageBoxBase):
             'QTableWidget::item{'
             f'  padding:6px 8px; border-bottom:1px solid {row_sep};'
             '}'
-            f'QTableWidget::item:hover{{background:{hover_bg};}}'
             f'QTableWidget::item:selected{{background:{sel_bg}; color:{sel_fg};}}'
             'QTableWidget::item:selected:active{'
             f'  background:{sel_bg}; color:{sel_fg};'
@@ -1346,9 +1451,9 @@ class Top250Dialog(MessageBoxBase):
             'QTableWidget::item:selected:!active{'
             f'  background:{sel_bg}; color:{sel_fg};'
             '}'
-            f'QHeaderView{{background:{header_bg}; border:none;}}'
-            f'QHeaderView::section{{background:{header_bg}; color:{text_color};'
-            ' border:none; padding:8px 8px; font-weight:600;}'
+            f'QHeaderView{{background:transparent; border:none;}}'
+            f'QHeaderView::section{{background:transparent; color:{text_color};'
+            ' border:none; padding:0px 8px; font-weight:600;}'
             'QScrollBar:vertical{background:transparent; width:8px; margin:4px 2px 4px 0;}'
             f'QScrollBar::handle:vertical{{background:{scroll_handle}; border-radius:4px;'
             ' min-height:28px;}'
@@ -1358,20 +1463,47 @@ class Top250Dialog(MessageBoxBase):
             'background:transparent;}'
         )
         self._link_color = link_color
-        self.table.setItemDelegateForColumn(
-            1, _Top250NameDelegate(self.table, self.media_type, link_color))
-        self.table.verticalHeader().setDefaultSectionSize(36)
+        self.table.setItemDelegate(_Top250CellDelegate(self.table))
+        self._name_delegate = _Top250NameDelegate(
+            self.table, self.media_type, link_color)
+        self.table.setItemDelegateForColumn(1, self._name_delegate)
+        self.table.verticalHeader().setDefaultSectionSize(38)
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         header = self.table.horizontalHeader()
+        header.setFixedHeight(36)
         header.setHighlightSections(False)
         header.setSectionResizeMode(0, QHeaderView.Fixed)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
         header.setSectionResizeMode(2, QHeaderView.Fixed)
         header.setSectionResizeMode(3, QHeaderView.Fixed)
-        self.table.setColumnWidth(0, 64)
-        self.table.setColumnWidth(2, 72)
-        self.table.setColumnWidth(3, 120)
-        self.viewLayout.addWidget(self.table, 1)
+        self.table.setColumnWidth(0, 60)
+        self.table.setColumnWidth(2, 68)
+        self.table.setColumnWidth(3, 80)
+        card_layout.addWidget(self.table, 1)
+        self.viewLayout.addWidget(table_card, 1)
+        self._populate()
+
+    def _sync_status_combo_labels(self) -> None:
+        done_label = '已读' if self.media_type == 'book' else '已看'
+        current = self.status_combo.currentIndex() if self.status_combo.count() else 0
+        self.status_combo.blockSignals(True)
+        self.status_combo.clear()
+        self.status_combo.addItem('全部状态', userData='all')
+        self.status_combo.addItem(done_label, userData='done')
+        self.status_combo.addItem('已标记', userData='wish')
+        self.status_combo.addItem(f'未{done_label[1:]}', userData='unread')
+        self.status_combo.setCurrentIndex(max(0, current))
+        self.status_combo.blockSignals(False)
+
+    def _on_type_changed(self, media_type: str) -> None:
+        target = 'book' if media_type == 'book' else 'movie'
+        if target == self.media_type:
+            return
+        self.media_type = target
+        self._subject_id = ''
+        self._name_delegate.set_media_type(target)
+        self._status = self._load_status(self.db, target)
+        self._sync_status_combo_labels()
         self._populate()
 
     def _load_status(self, db: Database, media_type: str) -> dict[str, str]:
@@ -1395,10 +1527,11 @@ class Top250Dialog(MessageBoxBase):
                 result[subject_id] = status
         return result
 
-    def _populate(self) -> None:
-        entries = top250.items(self.media_type)
-        self.table.setRowCount(len(entries))
-        if not entries:
+    def _populate(self, *_) -> None:
+        all_entries = top250.items(self.media_type)
+        done_label = '已读' if self.media_type == 'book' else '已看'
+        if not all_entries:
+            self.progress_label.setText('榜单每 7 天自动更新；双击已记录条目可查看详情。')
             self.table.setRowCount(1)
             msg = '正在拉取豆瓣 Top250 榜单，请稍候…' if not self._auto_refreshed else '榜单缓存尚未就绪，可点击右上角「立即刷新」。'
             placeholder = QTableWidgetItem(msg)
@@ -1408,31 +1541,83 @@ class Top250Dialog(MessageBoxBase):
                 self._auto_refreshed = True
                 self._start_refresh()
             return
+
+        done_count = sum(
+            1 for entry in all_entries
+            if self._status.get(str(entry.get('id') or ''), '') == 'done'
+        )
+        self.progress_label.setText(
+            f'{done_label} {done_count} / {len(all_entries)} · 双击已记录条目可查看详情，点「豆瓣 ↗」在浏览器打开'
+        )
+
+        query = self.search_edit.text().strip().lower()
+        status_filter = self.status_combo.currentData() or 'all'
+        entries = []
+        for entry in all_entries:
+            subject_id = str(entry.get('id') or '')
+            status = self._status.get(subject_id, '')
+            if query and query not in entry['title'].lower():
+                continue
+            if status_filter == 'done' and status != 'done':
+                continue
+            if status_filter == 'wish' and status != 'wish':
+                continue
+            if status_filter == 'unread' and status != '':
+                continue
+            entries.append(entry)
+
+        if not entries:
+            self.table.setRowCount(1)
+            empty_item = QTableWidgetItem('没有匹配的榜单条目')
+            empty_item.setFlags(Qt.NoItemFlags)
+            self.table.setItem(0, 1, empty_item)
+            return
+
+        self.table.setRowCount(len(entries))
+        self.table._hover_row = -1
+        self.table._hover_link_row = -1
         current_row = -1
         text_color = QColor('#e8eaed') if isDarkTheme() else QColor('#1c1917')
+        accent_color = QColor(self._link_color)
         for row, entry in enumerate(entries):
             subject_id = str(entry.get('id') or '')
-            rank_item = QTableWidgetItem(f"{entry['rank']:02d}")
+            rank_val = int(entry['rank'])
+            rank_item = QTableWidgetItem(f"{rank_val:02d}")
             rank_item.setTextAlignment(Qt.AlignCenter)
             rank_item.setData(Qt.UserRole, subject_id)
+            if rank_val <= 3:
+                rank_font = rank_item.font()
+                rank_font.setWeight(QFont.Bold)
+                rank_item.setFont(rank_font)
+                rank_item.setForeground(accent_color)
+            else:
+                rank_item.setForeground(text_color)
+
             status = self._status.get(subject_id, '')
             highlighted = bool(self._subject_id and subject_id == self._subject_id)
             name_item = QTableWidgetItem('')
             name_item.setData(Qt.UserRole, entry['title'])
             name_item.setData(Qt.UserRole + 1, status)
             name_item.setData(Qt.UserRole + 2, highlighted)
+            name_item.setData(Qt.UserRole + 3, query)
             name_item.setToolTip(entry['title'])
+            name_item.setForeground(text_color)
+
             score_item = QTableWidgetItem(
                 f"{entry['rating']:.1f}" if entry['rating'] else '')
             score_item.setTextAlignment(Qt.AlignCenter)
+            score_font = score_item.font()
+            score_font.setWeight(QFont.DemiBold)
+            score_item.setFont(score_font)
+            score_item.setForeground(accent_color)
+
             url = entry.get('url') or ''
-            link_item = QTableWidgetItem('豆瓣链接' if url else '')
+            link_item = QTableWidgetItem('豆瓣 ↗' if url else '')
             link_item.setToolTip(url)
-            link_item.setForeground(QColor(self._link_color))
+            link_item.setForeground(accent_color)
             link_item.setTextAlignment(Qt.AlignCenter)
             link_item.setData(Qt.UserRole, url)
-            for cell in (rank_item, name_item, score_item):
-                cell.setForeground(text_color)
+
             for column, cell in enumerate((rank_item, name_item, score_item, link_item)):
                 self.table.setItem(row, column, cell)
             if highlighted:
@@ -1453,6 +1638,13 @@ class Top250Dialog(MessageBoxBase):
     def _on_refresh_finished(self, ok: bool) -> None:
         self.refresh_btn.setEnabled(True)
         self.refresh_btn.setText('立即刷新')
+        if ok and self.db is not None:
+            try:
+                from app.media_meta import apply_top250_ratings
+                apply_top250_ratings(self.db)
+                self._record_changed = True
+            except Exception:
+                pass
         self._status = self._load_status(self.db, self.media_type)
         self._populate()
         if not ok and not top250.items(self.media_type):
@@ -1488,9 +1680,18 @@ class Top250Dialog(MessageBoxBase):
             QDesktopServices.openUrl(QUrl(url))
 
     def done(self, result: int) -> None:  # noqa: N802 - Qt 命名
-        if self._refresh_worker is not None and self._refresh_worker.isRunning():
-            self._refresh_worker.requestInterruption()
-            self._refresh_worker.wait(1500)
+        if self._refresh_worker is not None:
+            try:
+                self._refresh_worker.finished_refresh.disconnect(self._on_refresh_finished)
+            except (RuntimeError, TypeError):
+                pass
+            if self._refresh_worker.isRunning():
+                self._refresh_worker.requestInterruption()
+                self._refresh_worker.wait(1500)
+                if self._refresh_worker.isRunning():
+                    # 防止对话关闭后线程才结束时访问已销毁的对话框
+                    self._refresh_worker.setParent(None)
+                    self._refresh_worker.finished.connect(self._refresh_worker.deleteLater)
         super().done(result)
 
 
@@ -2686,34 +2887,67 @@ class SnapshotPickerDialog(MessageBoxBase):
         self.widget.setFixedWidth(600)
         self.yesButton.setText('恢复此备份')
         self.cancelButton.setText('取消')
-        self.viewLayout.setSpacing(10)
+        self.viewLayout.setSpacing(12)
         self.viewLayout.addWidget(SubtitleLabel('从同步目录恢复', self))
-        hint = CaptionLabel(
-            '每台设备保留 3 份自动备份 + 2 份手动备份。恢复会用所选快照覆盖本机数据库，'
-            '覆盖前会把当前数据库自动备份到 data/backups；笔记会在恢复后自动合并。',
-            self,
-        )
-        hint.setWordWrap(True)
-        hint.setTextColor('#5f6b7a', '#8d95a5')
-        self.viewLayout.addWidget(hint)
 
         self.combo = SnapshotComboBox(self)
         for snapshot in snapshots:
             self.combo.addItem(self._label(snapshot), userData=snapshot)
         self.combo.setCurrentIndex(0)
-        self.combo.setFixedWidth(500)
+        self.combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.viewLayout.addWidget(self.combo)
 
-        self.detail = CaptionLabel('', self)
-        self.detail.setWordWrap(True)
-        self.detail.setTextColor('#4b5563', '#5d6474')
-        self.viewLayout.addWidget(self.detail)
+        self.detail_card = QFrame(self)
+        self.detail_card.setObjectName('snapshotDetailCard')
+        if isDarkTheme():
+            self.detail_card.setStyleSheet(
+                'QFrame#snapshotDetailCard{'
+                '  background:rgba(255,255,255,0.04);'
+                '  border:1px solid rgba(255,255,255,0.08);'
+                '  border-radius:10px;'
+                '}'
+            )
+        else:
+            self.detail_card.setStyleSheet(
+                'QFrame#snapshotDetailCard{'
+                '  background:#fbf8f1;'
+                '  border:1px solid rgba(28,25,23,0.09);'
+                '  border-radius:10px;'
+                '}'
+            )
+        card_layout = QVBoxLayout(self.detail_card)
+        card_layout.setContentsMargins(14, 12, 14, 12)
+        card_layout.setSpacing(6)
+
+        self.data_label = BodyLabel('', self.detail_card)
+        self.data_label.setWordWrap(True)
+        card_layout.addWidget(self.data_label)
+
+        self.compare_label = CaptionLabel('', self.detail_card)
+        self.compare_label.setWordWrap(True)
+        self.compare_label.setTextColor('#8a5a10', '#e5b45f')
+        card_layout.addWidget(self.compare_label)
+
+        self.meta_label = CaptionLabel('', self.detail_card)
+        self.meta_label.setWordWrap(True)
+        self.meta_label.setTextColor('#5f6b7a', '#8d95a5')
+        card_layout.addWidget(self.meta_label)
+
+        self.viewLayout.addWidget(self.detail_card)
 
         if warning:
             warn_label = CaptionLabel(warning, self)
             warn_label.setWordWrap(True)
             warn_label.setTextColor('#b45309', '#e5b45f')
             self.viewLayout.addWidget(warn_label)
+
+        hint = CaptionLabel(
+            '恢复前会自动备份当前数据库到 data/backups；封面图片不随快照同步，恢复后可按提示补全。',
+            self,
+        )
+        hint.setWordWrap(True)
+        hint.setTextColor('#5f6b7a', '#8d95a5')
+        self.viewLayout.addWidget(hint)
 
         self.combo.currentIndexChanged.connect(self._refresh_detail)
         self._refresh_detail()
@@ -2733,16 +2967,14 @@ class SnapshotPickerDialog(MessageBoxBase):
             parts = [f"{counts.get('records', 0)}条记录"]
         doulists = counts.get('doulists', 0)
         if doulists:
-            parts.append(f"{doulists}个豆列")
+            parts.append(f"豆列 {doulists}")
         plan_items = counts.get('plan_items', 0)
         if plan_items:
-            parts.append(f"{plan_items}项计划")
-        book_words = counts.get('book_words', 0)
-        if book_words:
-            parts.append(f"{book_words}本字数")
-        notes = counts.get('book_annotations', 0)
-        if notes:
-            parts.append(f"{notes}条笔记")
+            parts.append(f"计划 {plan_items}")
+        if 'book_annotations' in counts:
+            parts.append(f"笔记 {counts.get('book_annotations', 0)}")
+        if 'summaries' in counts:
+            parts.append(f"简介 {counts.get('summaries', 0)}")
         return ' · '.join(parts)
 
     @staticmethod
@@ -2788,63 +3020,50 @@ class SnapshotPickerDialog(MessageBoxBase):
 
     def _refresh_detail(self) -> None:
         item = self.selected_snapshot()
-        lines: list[str] = []
         counts = item.get('counts')
         if isinstance(counts, dict):
             movie, book = counts.get('records_movie'), counts.get('records_book')
             if movie is not None and book is not None:
-                data_parts = [f"影视 {movie} 条 · 读书 {book} 条"
-                              f"（共 {counts.get('records', 0)} 条）"]
+                data_parts = [f"影视 {movie} 条 · 读书 {book} 条"]
             else:
                 data_parts = [f"{counts.get('records', 0)} 条记录"]
             doulists = counts.get('doulists', 0)
             doulist_items = counts.get('doulist_items', 0)
             if doulists or doulist_items:
-                data_parts.append(f"{doulists} 个豆列（{doulist_items} 条）")
+                data_parts.append(f"豆列 {doulists} 个（{doulist_items} 条）")
             plan_folders = counts.get('plan_folders', 0)
             plan_items = counts.get('plan_items', 0)
             if plan_folders or plan_items:
-                data_parts.append(f"{plan_items} 项计划（{plan_folders} 个清单）")
-            book_words = counts.get('book_words', 0)
-            if book_words:
-                data_parts.append(f"{book_words} 本字数统计")
-            book_meta = counts.get('book_meta', 0)
-            if book_meta:
-                data_parts.append(f"{book_meta} 条书籍元数据")
-            notes = counts.get('book_annotations', 0)
-            if notes:
-                data_parts.append(f"笔记 {notes} 条（单独同步）")
-            ignored = counts.get('ignored_subjects', 0)
-            purged = counts.get('purged_records', 0)
-            if ignored or purged:
-                data_parts.append(f"忽略 {ignored} 条 · 删除标记 {purged} 条")
-            updated = item.get('records_updated') or ''
-            if updated:
-                data_parts.append(f"最近更新 {self._fmt_time(updated)}")
-            lines.append('数据：' + ' · '.join(data_parts))
+                data_parts.append(f"计划 {plan_items} 项（{plan_folders} 个清单）")
+            if 'book_annotations' in counts:
+                data_parts.append(f"笔记 {counts.get('book_annotations', 0)} 条")
+            if 'summaries' in counts:
+                data_parts.append(f"简介 {counts.get('summaries', 0)} 条")
+            self.data_label.setText(' · '.join(data_parts))
         elif not item.get('downloaded', True):
-            lines.append('数据：尚未下载到本机，恢复时可能要先等待同步')
+            self.data_label.setText('尚未下载到本机，恢复时可能要先等待 iCloud 同步')
+        else:
+            self.data_label.setText('暂无数据统计')
 
         compare = self._compare_line(item)
+        self.compare_label.setVisible(bool(compare))
         if compare:
-            lines.append(compare)
+            self.compare_label.setText(compare)
 
-        meta_parts = [f"文件 {item.get('snapshot', '')}"]
+        meta_parts = [item.get('snapshot', '')]
         if item.get('downloaded', True):
             meta_parts.append(self._size_text(int(item.get('size') or 0)))
         else:
             meta_parts.append('未下载')
+        device = item.get('device') or ''
         version = item.get('app_version') or ''
-        if version:
-            meta_parts.append(f'由 v{version} 创建')
-            if version != APP_VERSION:
-                meta_parts.append(f'与当前 {APP_VERSION_TEXT} 不同，可能不完全兼容')
+        if device and version:
+            meta_parts.append(f'来自 {device} (v{version})')
+        elif version:
+            meta_parts.append(f'v{version}')
         if item.get('snapshot') and item.get('snapshot') == (self.local or {}).get('last_snapshot'):
             meta_parts.append('本机上次备份')
-        meta_parts.append('校验值已核对' if item.get('sha256') else '旧快照（无校验值）')
-        lines.append(' · '.join(meta_parts))
-        lines.append('提示：封面图片不随快照同步，恢复后可按提示从豆瓣补全。')
-        self.detail.setText('\n'.join(lines))
+        self.meta_label.setText(' · '.join(part for part in meta_parts if part))
 
     def _compare_line(self, item: dict) -> str:
         """把快照和本机当前数据做规模对比，直观判断哪份更完整/更新。"""

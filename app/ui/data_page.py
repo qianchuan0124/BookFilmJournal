@@ -345,6 +345,8 @@ class _ElidedStateToolTip(QFrame):
 SUMMARY_SKIP_KEY = 'summary_skip_ids'
 RATING_SKIP_KEY = 'rating_skip_ids'
 COVER_SKIP_KEY = 'cover_skip_ids'
+PAGE_SKIP_KEY = 'page_skip_ids'
+DURATION_SKIP_KEY = 'duration_skip_ids'
 FAIL_COUNTS_KEY = 'backfill_fail_counts'
 _MAX_FAILS_BEFORE_SKIP = 3
 _MAX_ITEMS_PER_ROUND = 40
@@ -418,10 +420,14 @@ def _record_failures(db: Database, kind: str, skip_key: str,
 def missing_metadata_counts(db: Database) -> tuple[int, int, int, int, int]:
     """统计缺失的封面、页数、时长、豆瓣评分与简介，用于同步后自动补全。"""
     covers = len(_missing_cover_rows(db))
+    page_skip = _read_skip(db, PAGE_SKIP_KEY)
+    duration_skip = _read_skip(db, DURATION_SKIP_KEY)
     pages = sum(1 for subject in db.book_subjects_for_meta()
-                if not has_subject_meta('book', subject['subject_id']))
+                if ('book', str(subject['subject_id'])) not in page_skip
+                and not has_subject_meta('book', subject['subject_id']))
     durations = sum(1 for subject in db.movie_subjects_for_meta()
-                    if not has_subject_meta('movie', subject['subject_id']))
+                    if ('movie', str(subject['subject_id'])) not in duration_skip
+                    and not has_subject_meta('movie', subject['subject_id']))
     try:
         rating_skip = {tuple(item) for item in
                        json.loads(db.get_setting(RATING_SKIP_KEY) or '[]')}
@@ -511,8 +517,10 @@ class BackfillWorker(QThread):
         return downloaded, failed
 
     def _backfill_pages(self) -> tuple[int, int]:
+        skip = _read_skip(self.db, PAGE_SKIP_KEY)
         missing = [subject for subject in self.db.book_subjects_for_meta()
-                   if book_pages(subject['subject_id']) is None]
+                   if ('book', str(subject['subject_id'])) not in skip
+                   and book_pages(subject['subject_id']) is None]
         if not missing:
             return 0, 0
         result = ensure_subject_meta(
@@ -520,11 +528,22 @@ class BackfillWorker(QThread):
             progress=lambda message, index, total: self.progress.emit(message, index, total),
             db=self.db, should_stop=lambda: self._stop,
         )
+        if not self._stop:
+            ok_keys, retry_failed = [], []
+            for subject in missing:
+                sid = str(subject['subject_id'])
+                if has_subject_meta('book', sid):
+                    ok_keys.append(('book', sid))
+                else:
+                    retry_failed.append(('book', sid))
+            _record_failures(self.db, 'page', PAGE_SKIP_KEY, retry_failed, ok_keys)
         return int(result.get('fetched', 0)), int(result.get('failed', 0))
 
     def _backfill_durations(self) -> tuple[int, int]:
+        skip = _read_skip(self.db, DURATION_SKIP_KEY)
         missing = [subject for subject in self.db.movie_subjects_for_meta()
-                   if movie_duration(subject['subject_id']) is None]
+                   if ('movie', str(subject['subject_id'])) not in skip
+                   and movie_duration(subject['subject_id']) is None]
         if not missing:
             return 0, 0
         result = ensure_subject_meta(
@@ -532,6 +551,15 @@ class BackfillWorker(QThread):
             progress=lambda message, index, total: self.progress.emit(message, index, total),
             db=self.db, should_stop=lambda: self._stop,
         )
+        if not self._stop:
+            ok_keys, retry_failed = [], []
+            for subject in missing:
+                sid = str(subject['subject_id'])
+                if has_subject_meta('movie', sid):
+                    ok_keys.append(('movie', sid))
+                else:
+                    retry_failed.append(('movie', sid))
+            _record_failures(self.db, 'duration', DURATION_SKIP_KEY, retry_failed, ok_keys)
         return int(result.get('fetched', 0)), int(result.get('failed', 0))
 
     def _backfill_ratings(self) -> tuple[int, int]:
@@ -666,6 +694,22 @@ class BackfillWorker(QThread):
                        + summary_failed)
 
 
+class _RestoreWorker(QThread):
+    finished_restore = Signal(object, str)
+
+    def __init__(self, db: Database, manifest: dict, parent=None):
+        super().__init__(parent)
+        self.db = db
+        self.manifest = manifest
+
+    def run(self) -> None:
+        try:
+            result = restore_snapshot(self.db, self.manifest)
+            self.finished_restore.emit(result, '')
+        except Exception as exc:
+            self.finished_restore.emit(None, str(exc))
+
+
 class DataPage(QWidget):
     records_changed = Signal()
 
@@ -675,6 +719,7 @@ class DataPage(QWidget):
         self.setObjectName('dataPage')
         self._dirty = False
         self._backfill_worker = None
+        self._restore_worker = None
         self._backfill_tip = None
 
         outer = QVBoxLayout(self)
@@ -1536,14 +1581,21 @@ class DataPage(QWidget):
         if not picker.exec():
             return
         manifest = picker.selected_snapshot()
-        try:
-            result = restore_snapshot(self.db, manifest)
-        except SyncError as exc:
-            InfoBar.error('恢复失败', str(exc), parent=self,
-                          position=InfoBarPosition.TOP, duration=6000)
+        if self._restore_worker is not None and self._restore_worker.isRunning():
             return
-        except Exception as exc:
-            InfoBar.error('恢复失败', str(exc), parent=self,
+        self.sync_restore_button.setEnabled(False)
+        self.sync_restore_button.setText('恢复中…')
+        self.sync_status.setText('正在恢复云端快照，请稍候…')
+        self._restore_worker = _RestoreWorker(self.db, manifest, self)
+        self._restore_worker.finished_restore.connect(self._on_restore_finished)
+        self._restore_worker.start()
+
+    def _on_restore_finished(self, result, error: str) -> None:
+        self.sync_restore_button.setEnabled(True)
+        self.sync_restore_button.setText('从云端恢复')
+        if error or not isinstance(result, dict):
+            self.refresh_sync()
+            InfoBar.error('恢复失败', error or '未知错误', parent=self,
                           position=InfoBarPosition.TOP, duration=6000)
             return
         self.refresh()

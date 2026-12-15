@@ -447,6 +447,9 @@ class MainWindow(FluentWindow):
             filled = 0
         self.mark_pages_dirty('movie_page', 'book_page', 'doulist_page', 'plan_page',
                               'data_page')
+        current = self.stackedWidget.currentWidget()
+        if current is not None and hasattr(current, 'refresh_if_dirty'):
+            current.refresh_if_dirty()
         # 榜单评分回填完后，再启动一轮静默补全，剩余未覆盖条目才需要联网。
         QTimer.singleShot(600, self._backfill_after_sync)
 

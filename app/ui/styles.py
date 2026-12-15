@@ -150,7 +150,9 @@ def install_flat_buttons() -> None:
 
     from qfluentwidgets import InfoBar
     if not getattr(InfoBar, '_shuying_styled', False):
-        from PySide6.QtGui import QColor
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QColor, QPainter, QPen
+        from PySide6.QtWidgets import QFrame
 
         orig_infobar_init = InfoBar.__init__
 
@@ -159,11 +161,26 @@ def install_flat_buttons() -> None:
             self.setCustomBackgroundColor(QColor('#fdfcf9'), QColor('#26282e'))
             setCustomStyleSheet(
                 self,
-                'InfoBar{border:1px solid rgba(28,25,23,0.12); border-radius:12px;}',
-                'InfoBar{border:1px solid rgba(255,255,255,0.12); border-radius:12px;}',
+                'InfoBar{border:none; background:transparent;}',
+                'InfoBar{border:none; background:transparent;}',
             )
 
+        def infobar_paint_patched(self, event):
+            QFrame.paintEvent(self, event)
+            if self.lightBackgroundColor is None:
+                return
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            dark = isDarkTheme()
+            bg = self.darkBackgroundColor if dark else self.lightBackgroundColor
+            border = QColor(255, 255, 255, 30) if dark else QColor(28, 25, 23, 30)
+            rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            painter.setBrush(bg)
+            painter.setPen(QPen(border, 1))
+            painter.drawRoundedRect(rect, 10, 10)
+
         InfoBar.__init__ = infobar_patched
+        InfoBar.paintEvent = infobar_paint_patched
         InfoBar._shuying_styled = True
 
 

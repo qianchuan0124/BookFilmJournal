@@ -84,6 +84,8 @@ LOCAL_SETTING_KEYS = (
     'summary_skip_ids',
     'rating_skip_ids',
     'cover_skip_ids',
+    'page_skip_ids',
+    'duration_skip_ids',
     'backfill_fail_counts',
     'backfill_cooldown_until',
 )
@@ -96,7 +98,8 @@ PRESERVE_ON_RESTORE = (
     'kindle_smtp_sender', 'kindle_smtp_receiver', 'kindle_smtp_ssl',
     'kindle_smtp_password_dpapi',
     'apple_annotations_path', 'apple_library_path',
-    'summary_skip_ids', 'rating_skip_ids', 'cover_skip_ids', 'backfill_fail_counts',
+    'summary_skip_ids', 'rating_skip_ids', 'cover_skip_ids',
+    'page_skip_ids', 'duration_skip_ids', 'backfill_fail_counts',
     'backfill_cooldown_until',
 )
 
@@ -247,6 +250,16 @@ def _counts(conn: sqlite3.Connection) -> dict[str, int]:
         except sqlite3.Error:
             result[table] = 0
     return result
+
+
+def _summaries_count(conn: sqlite3.Connection) -> int:
+    try:
+        return int(conn.execute(
+            "SELECT COUNT(*) FROM records WHERE COALESCE(deleted_at, '')=''"
+            " AND TRIM(COALESCE(summary, ''))<>''"
+        ).fetchone()[0])
+    except sqlite3.Error:
+        return 0
 
 
 def _media_counts(conn: sqlite3.Connection) -> dict[str, int]:
@@ -498,6 +511,7 @@ def list_snapshots(folder: Optional[Path]) -> list[dict]:
                     media = _media_counts(conn)
                     counts['records_movie'] = media['movie']
                     counts['records_book'] = media['book']
+                    counts['summaries'] = _summaries_count(conn)
                     records_updated = _records_updated(conn)
                 finally:
                     conn.close()
@@ -508,6 +522,10 @@ def list_snapshots(folder: Optional[Path]) -> list[dict]:
                 notes = _sidecar_notes_count(sidecar)
                 if notes is not None:
                     counts['book_annotations'] = notes
+            if counts is not None and 'book_annotations' not in counts and manifest and name == latest_name:
+                m_counts = manifest.get('counts') or {}
+                if isinstance(m_counts, dict) and m_counts.get('book_annotations') is not None:
+                    counts['book_annotations'] = int(m_counts['book_annotations'])
         items.append({
             'snapshot': name,
             'tag': info['tag'],
@@ -1361,6 +1379,7 @@ def create_snapshot(db, force: bool = False, kind: str = KIND_MANUAL) -> dict:
         counts['records_movie'] = media['movie']
         counts['records_book'] = media['book']
         counts['book_annotations'] = _notes_count(source)
+        counts['summaries'] = _summaries_count(target)
         last_updated = _records_updated(target)
         sidecar = _collect_sidecar(target)
         sidecar['bookAnnotations'] = counts.get('book_annotations', 0)
@@ -1680,6 +1699,7 @@ def db_overview(db) -> dict:
             counts['records_movie'] = media['movie']
             counts['records_book'] = media['book']
             counts['book_annotations'] = _notes_count(conn)
+            counts['summaries'] = _summaries_count(conn)
             return {'counts': counts, 'records_updated': _records_updated(conn)}
         finally:
             conn.close()

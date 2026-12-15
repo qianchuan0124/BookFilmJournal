@@ -1,7 +1,7 @@
 """小徽标（如 TOP250）。"""
 import weakref
 
-from PySide6.QtCore import QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QRectF, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QLabel, QSizePolicy
 from qfluentwidgets import isDarkTheme, qconfig
@@ -68,11 +68,15 @@ class BadgeLabel(QLabel):
             return
         super().mousePressEvent(event)
 
+    def _emit_clicked(self) -> None:
+        self.clicked.emit()
+
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         if event.button() == Qt.LeftButton and self.rect().contains(
                 event.position().toPoint()):
-            self.clicked.emit()
             event.accept()
+            # 延后到事件循环下一轮再发信号，避免在 mouseReleaseEvent 内同步 exec() 模态弹窗引发 macOS Qt 崩溃。
+            QTimer.singleShot(0, self, self._emit_clicked)
             return
         super().mouseReleaseEvent(event)
 
