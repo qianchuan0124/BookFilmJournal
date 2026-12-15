@@ -15,7 +15,7 @@ from app.config import CACHE_DIR
 
 CACHE_PATH = CACHE_DIR / 'top250.json'
 MAX_AGE_SECONDS = 7 * 24 * 3600
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 _MEMO: Dict[str, object] = {}
 
@@ -53,6 +53,34 @@ def _ratings(media_type: str) -> Dict[str, float]:
             result[str(subject_id)] = round(float(value), 1)
         except (TypeError, ValueError):
             continue
+    return result
+
+
+def items(media_type: str) -> list[dict]:
+    """榜单条目（按名次排序）：名次、标题、评分、豆瓣链接、封面地址。"""
+    key = 'movie_items' if media_type == 'movie' else 'book_items'
+    raw = _load_raw().get(key) or []
+    if not isinstance(raw, list):
+        return []
+    result = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            rank = int(entry.get('rank') or 0)
+        except (TypeError, ValueError):
+            continue
+        if rank <= 0:
+            continue
+        result.append({
+            'rank': rank,
+            'id': str(entry.get('id') or ''),
+            'title': str(entry.get('title') or ''),
+            'url': str(entry.get('url') or ''),
+            'cover': str(entry.get('cover') or ''),
+            'rating': round(float(entry.get('rating') or 0), 1),
+        })
+    result.sort(key=lambda item: item['rank'])
     return result
 
 
@@ -99,6 +127,7 @@ def _fetch_collection(media_type: str, should_stop=None):
     }
     ranks: Dict[str, int] = {}
     ratings: Dict[str, float] = {}
+    entries: list[dict] = []
     for start in range(0, 250, 50):
         if should_stop is not None and should_stop():
             break
@@ -121,8 +150,16 @@ def _fetch_collection(media_type: str, should_stop=None):
                     value = 0.0
                 if value > 0:
                     ratings[subject_id] = round(value, 1)
+                entries.append({
+                    'rank': start + offset + 1,
+                    'id': subject_id,
+                    'title': str(item.get('title') or ''),
+                    'url': str(item.get('url') or item.get('uri') or ''),
+                    'cover': str(item.get('cover_url') or ''),
+                    'rating': round(value, 1) if value > 0 else 0,
+                })
         time.sleep(0.6)
-    return ranks, ratings
+    return ranks, ratings, entries
 
 
 def refresh_top250(force: bool = False, should_stop=None) -> bool:
@@ -134,13 +171,14 @@ def refresh_top250(force: bool = False, should_stop=None) -> bool:
     for media_type in ('movie', 'book'):
         if should_stop is not None and should_stop():
             break
-        ranks, ratings = _fetch_collection(media_type, should_stop=should_stop)
+        ranks, ratings, entries = _fetch_collection(media_type, should_stop=should_stop)
         # 半途被限流时只拿到前几十条：别用残缺榜单覆盖完整缓存。
         if len(ranks) < 200:
             continue
         if ranks:
             raw[media_type] = ranks
             raw['movie_ratings' if media_type == 'movie' else 'book_ratings'] = ratings
+            raw['movie_items' if media_type == 'movie' else 'book_items'] = entries
             changed = True
     if changed:
         raw['fetched_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')

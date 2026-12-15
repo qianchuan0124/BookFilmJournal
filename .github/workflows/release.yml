@@ -203,8 +203,15 @@ jobs:
           NOTES_FILE="docs/releases/${TAG}.md"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
+            EDIT_ARGS=()
             if [ -f "$NOTES_FILE" ]; then
-              gh release edit "$TAG" --notes-file "$NOTES_FILE"
+              EDIT_ARGS+=(--notes-file "$NOTES_FILE")
+            fi
+            if [ "$INPUT_DRAFT" != "true" ]; then
+              EDIT_ARGS+=(--draft=false)
+            fi
+            if [ "${#EDIT_ARGS[@]}" -gt 0 ]; then
+              gh release edit "$TAG" "${EDIT_ARGS[@]}"
             fi
           else
             CREATE_ARGS=(--title "$TAG")

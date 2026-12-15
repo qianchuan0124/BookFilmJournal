@@ -2,7 +2,7 @@
   <img src="./docs/images/icon-rounded.png" width="96" alt="书影记录">
   <h1>书影记录</h1>
   <p>把豆瓣上的观影与阅读，整理成一座属于自己的私人档案馆。</p>
-  <p><code>v0.1.1</code> · Python 3.13 · PySide6 · QFluentWidgets · SQLite</p>
+  <p><code>v0.1.2</code> · Python 3.13 · PySide6 · QFluentWidgets · SQLite</p>
 </div>
 
 **书影记录** 是一个基于 **QFluentWidgets + PySide6** 的豆瓣书影音本地管理工具：把观影/读书记录、想看/想读、豆列和计划同步到本地 SQLite，按本地生效日期浏览，并生成可归档的 HTML / PNG 报告。
@@ -364,15 +364,15 @@ GUIDE_PREVIEW_DIR=~/Desktop/preview .venv/bin/python tools/make_guide_images.py
 
 ## 📝 更新日志
 
-### 未发布
+### v0.1.2
 
-**图书笔记** —— 本地书库新增 Apple Books 与 Kindle 笔记：可导入 macOS「图书」的 AEAnnotation / BKLibrary（只读）或 Kindle `My Clippings.txt`，按书名自动绑定读书记录和本地书；支持合并去重、搜索高亮、编辑/删除、手动绑定与 Markdown 导出。
+**本地书库 & Kindle 管理、图书笔记、手账重构与报告升级**：
 
-其他改进：
-
-- 云同步新增 `notes/book_notes_<设备>.json` 按设备合并笔记：同一标注内容不同会生成冲突，可在「应用设置 → 云同步 → 笔记冲突」按书名分组处理（保留本机 / 采用远端 / 两个都保留）；快照侧车只记录可读笔记数量，笔记表本身仍不进入数据库快照。
-- Kindle 缩略图对「有 EXTH 113 记录但 ASIN 为空」的文件补稳定 ASIN；纯文本/PDF 不受影响。
-- Debug 环境启动时跳过探索空间自动连通性检测，仍可在「探索空间」手动检测。
+- **本地书库 & Kindle 管理**：支持本地电子书导入、文件夹扫描自动建组、分组管理（新建/重命名/删除/排序）、仿苹果风格拖拽排序、无跳变多选操作条、一键清空与回收站软删除；支持 Kindle 设备检测、USB 传输、安全弹出、设备书单比对、SMTP 邮件发送、Calibre 元数据补全及 EPUB 预览与排版优化；`LOCAL_ONLY_TABLES` / `LOCAL_SETTING_KEYS` 严格隔离本机数据。
+- **图书笔记**：支持导入 macOS「图书」AEAnnotation / BKLibrary 与 Kindle `My Clippings.txt`，按书名自动绑定读书记录与本地书；支持合并去重、搜索高亮、编辑/删除、Markdown 导出及 `notes/book_notes_<设备>.json` 跨设备冲突合并；读书记录新增 `全部 / 有笔记 / 无笔记` 筛选与词典书签状态图标。
+- **书影记录、豆列与计划升级**：观影/读书记录重构为按月分组双栏手账卡片与微批次平滑分页加载；新增暖纸亮色主题与圆形波纹切换动画；豆列/计划支持仿苹果拖拽排序、短评优先展示、`Libian SC` 做旧印泥“已看”邮戳，并支持点击 `TOP250` 徽章弹出完整榜单弹窗。
+- **豆瓣静默补全 & 跨表简介对齐**：加入限流保护、连续 3 次失败自动跳过与跨重启 6 小时静默冷却，启动与云恢复时自动对齐 `records` / `doulist_items` / `plan_items` 简介。
+- **报告生成与海报墙**：对齐移动端 `v31` 排名权重公式，优化无缝海报墙与 TOP 5 排版，短评精选扩展至 6 条，PNG 导出改为异步执行。
 
 ### v0.1.1
 

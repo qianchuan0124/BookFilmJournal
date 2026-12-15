@@ -5,10 +5,11 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QModelIndex, QPoint, QRectF, QSize, QThread, Qt, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QPainter, QPixmap
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QFontMetrics, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget,
+    QHeaderView, QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from qfluentwidgets import (
@@ -30,8 +31,10 @@ from app.config import (
     WISH_LABELS,
 )
 from app.db import Database
+from app import top250
 from app.top250 import rank_of
 from app.ui.formatting import display_title
+from app.ui.badges import TagLabel
 from app.douban import (
     extract_user_id_from_cookie, fetch_cover, fetch_subject_detail, sync_to_db,
 )
@@ -1124,6 +1127,386 @@ class ItemDetailDialog(MessageBoxBase):
         if self.url:
             QDesktopServices.openUrl(QUrl(self.url))
         return True
+
+
+class _Top250Table(QTableWidget):
+    """榜单表格：悬浮「豆瓣链接」列时显示手型与下划线。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self._hover_row = -1
+
+    def _row_url(self, row: int) -> str:
+        item = self.item(row, 3)
+        return str(item.data(Qt.UserRole) or '') if item is not None else ''
+
+    def _set_hover_row(self, row: int) -> None:
+        if row == self._hover_row:
+            return
+        if self._hover_row >= 0:
+            item = self.item(self._hover_row, 3)
+            if item is not None:
+                font = item.font()
+                font.setUnderline(False)
+                item.setFont(font)
+        self._hover_row = row
+        if row >= 0:
+            item = self.item(row, 3)
+            if item is not None:
+                font = item.font()
+                font.setUnderline(True)
+                item.setFont(font)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        index = self.indexAt(event.position().toPoint())
+        on_link = index.isValid() and index.column() == 3 and bool(self._row_url(index.row()))
+        self.viewport().setCursor(Qt.PointingHandCursor if on_link else Qt.ArrowCursor)
+        self._set_hover_row(index.row() if on_link else -1)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        self.viewport().setCursor(Qt.ArrowCursor)
+        self._set_hover_row(-1)
+        super().leaveEvent(event)
+
+
+class _Top250RefreshWorker(QThread):
+    finished_refresh = Signal(bool)
+
+    def run(self) -> None:
+        ok = False
+        try:
+            ok = top250.refresh_top250(force=True, should_stop=self.isInterruptionRequested)
+        except Exception:
+            ok = False
+        self.finished_refresh.emit(ok)
+
+
+class _Top250NameDelegate(QStyledItemDelegate):
+    """用轻量自绘替代 250 个 QWidget 子控件，避免弹窗打开卡顿。"""
+
+    def __init__(self, parent=None, media_type: str = 'movie', link_color: str = '#a06613'):
+        super().__init__(parent)
+        self._media_type = media_type
+        self._link_color = link_color
+
+    def paint(self, painter: QPainter, option, index: QModelIndex) -> None:
+        super().paint(painter, option, index)
+        title = str(index.data(Qt.UserRole) or '')
+        if not title:
+            return
+        status = str(index.data(Qt.UserRole + 1) or '')
+        highlighted = bool(index.data(Qt.UserRole + 2))
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.TextAntialiasing, True)
+
+        rect = option.rect.adjusted(8, 0, -8, 0)
+        font = QFont(option.font)
+        if highlighted:
+            font.setWeight(QFont.DemiBold)
+        painter.setFont(font)
+
+        tag_text = ''
+        tag_width = 0
+        if status:
+            tag_text = '已标记' if status == 'wish' else (
+                '已读' if self._media_type == 'book' else '已看')
+            tag_font = QFont(option.font)
+            tag_font.setPixelSize(10)
+            tag_font.setWeight(QFont.Medium)
+            tag_width = QFontMetrics(tag_font).horizontalAdvance(tag_text) + 24
+
+        avail = max(40, rect.width() - (tag_width + 6 if tag_width else 0))
+        fm = QFontMetrics(font)
+        elided = fm.elidedText(title, Qt.ElideRight, avail)
+        text_w = fm.horizontalAdvance(elided)
+
+        fg_color = QColor(self._link_color) if highlighted else QColor(
+            '#e8eaed' if isDarkTheme() else '#1c1917')
+        painter.setPen(fg_color)
+        painter.drawText(rect, Qt.AlignVCenter | Qt.AlignLeft, elided)
+
+        if tag_text:
+            tone = 'gold' if status == 'wish' else 'green'
+            light, dark = TagLabel.TONES[tone]
+            fg, fill = dark if isDarkTheme() else light
+            tag_x = rect.left() + text_w + 6
+            tag_y = rect.center().y() - 9.0
+            tag_rect = QRectF(tag_x, tag_y, float(tag_width), 18.0)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(*fill))
+            painter.drawRoundedRect(tag_rect, 4.5, 4.5)
+            painter.setBrush(QColor(fg))
+            painter.drawEllipse(QRectF(tag_x + 6.0, tag_rect.center().y() - 2.0, 4.0, 4.0))
+            painter.setPen(QColor(fg))
+            painter.setFont(tag_font)
+            painter.drawText(tag_rect.adjusted(13.0, 0.0, -5.0, 0.0),
+                             Qt.AlignVCenter | Qt.AlignLeft, tag_text)
+        painter.restore()
+
+
+class Top250Dialog(MessageBoxBase):
+    """当前缓存的豆瓣 Top250 榜单（按影视 / 图书分开展示）。"""
+
+    COLUMNS = ('排名', '名称', '评分', '豆瓣链接')
+
+    def __init__(self, parent=None, media_type: str = 'movie',
+                 subject_id: str = '', db: Database = None):
+        super().__init__(parent)
+        self.media_type = 'book' if media_type == 'book' else 'movie'
+        self._subject_id = str(subject_id or '')
+        if db is None:
+            db = getattr(parent, 'db', None)
+        self.db = db
+        self._refresh_worker = None
+        self._auto_refreshed = False
+        self._record_changed = False
+        self._status = self._load_status(db, self.media_type)
+        self.widget.setMinimumSize(760, 580)
+        # 亮色模式跟主窗口一致的暖纸底色，暗色用深炭底
+        bg = '#202020' if isDarkTheme() else '#f3efe6'
+        self.widget.setStyleSheet(
+            f'QFrame#centerWidget{{background:{bg}; border-radius:10px;}}'
+            'QFrame#buttonGroup{background:transparent; border:none;}')
+        self.yesButton.setVisible(False)
+        self.cancelButton.setText('关闭')
+        self.viewLayout.setSpacing(10)
+
+        label = '图书 Top250' if self.media_type == 'book' else '影视 Top250'
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        title_box.addWidget(SubtitleLabel(f'豆瓣 {label}', self))
+        hint = CaptionLabel(
+            '榜单每 7 天自动更新；双击已记录条目可查看详情，点「豆瓣链接」在浏览器打开。',
+            self,
+        )
+        hint.setTextColor('#5f6b7a', '#b9b5aa')
+        title_box.addWidget(hint)
+        header_row.addLayout(title_box, 1)
+        self.refresh_btn = PushButton(FluentIcon.SYNC, '立即刷新', self)
+        self.refresh_btn.clicked.connect(self._start_refresh)
+        header_row.addWidget(self.refresh_btn, 0, Qt.AlignVCenter)
+        self.viewLayout.addLayout(header_row)
+
+        self.table = _Top250Table(self)
+        self.table.setColumnCount(len(self.COLUMNS))
+        self.table.setHorizontalHeaderLabels(list(self.COLUMNS))
+        self.table.verticalHeader().setVisible(False)
+        self.table.setShowGrid(False)
+        self.table.setAlternatingRowColors(False)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.setWordWrap(False)
+        self.table.cellClicked.connect(self._on_cell_clicked)
+        self.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
+        if isDarkTheme():
+            text_color = '#e8eaed'
+            header_bg = '#2c2c2c'
+            row_sep = 'rgba(255,255,255,0.04)'
+            hover_bg = '#313131'
+            sel_bg = '#3c3528'
+            sel_fg = '#f8fafc'
+            scroll_handle = 'rgba(255,255,255,0.18)'
+            scroll_hover = 'rgba(255,255,255,0.32)'
+            link_color = '#e5b45f'
+        else:
+            text_color = '#1c1917'
+            header_bg = '#fbf8f1'
+            row_sep = 'rgba(28,25,23,0.07)'
+            hover_bg = '#f7f2e7'
+            sel_bg = '#f0e6d0'
+            sel_fg = '#1c1917'
+            scroll_handle = 'rgba(120,113,108,0.28)'
+            scroll_hover = 'rgba(120,113,108,0.46)'
+            link_color = '#a06613'
+        palette = self.table.palette()
+        palette.setColor(palette.ColorRole.Highlight, QColor(sel_bg))
+        palette.setColor(palette.ColorRole.HighlightedText, QColor(sel_fg))
+        self.table.setPalette(palette)
+        self.table.setStyleSheet(
+            'QTableWidget{'
+            f'  background:transparent; border:none; color:{text_color};'
+            f'  selection-background-color:{sel_bg}; selection-color:{sel_fg};'
+            '  outline:none; font-size:13px;'
+            '}'
+            'QTableWidget::item{'
+            f'  padding:6px 8px; border-bottom:1px solid {row_sep};'
+            '}'
+            f'QTableWidget::item:hover{{background:{hover_bg};}}'
+            f'QTableWidget::item:selected{{background:{sel_bg}; color:{sel_fg};}}'
+            'QTableWidget::item:selected:active{'
+            f'  background:{sel_bg}; color:{sel_fg};'
+            '}'
+            'QTableWidget::item:selected:!active{'
+            f'  background:{sel_bg}; color:{sel_fg};'
+            '}'
+            f'QHeaderView{{background:{header_bg}; border:none;}}'
+            f'QHeaderView::section{{background:{header_bg}; color:{text_color};'
+            ' border:none; padding:8px 8px; font-weight:600;}'
+            'QScrollBar:vertical{background:transparent; width:8px; margin:4px 2px 4px 0;}'
+            f'QScrollBar::handle:vertical{{background:{scroll_handle}; border-radius:4px;'
+            ' min-height:28px;}'
+            f'QScrollBar::handle:vertical:hover{{background:{scroll_hover};}}'
+            'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical{height:0px;}'
+            'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical{'
+            'background:transparent;}'
+        )
+        self._link_color = link_color
+        self.table.setItemDelegateForColumn(
+            1, _Top250NameDelegate(self.table, self.media_type, link_color))
+        self.table.verticalHeader().setDefaultSectionSize(36)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        header = self.table.horizontalHeader()
+        header.setHighlightSections(False)
+        header.setSectionResizeMode(0, QHeaderView.Fixed)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.Fixed)
+        header.setSectionResizeMode(3, QHeaderView.Fixed)
+        self.table.setColumnWidth(0, 64)
+        self.table.setColumnWidth(2, 72)
+        self.table.setColumnWidth(3, 120)
+        self.viewLayout.addWidget(self.table, 1)
+        self._populate()
+
+    def _load_status(self, db: Database, media_type: str) -> dict[str, str]:
+        """本期榜单条目的本机记录状态：done=已看/已读，wish=已标记。"""
+        if db is None:
+            return {}
+        try:
+            with db._connect() as conn:
+                rows = conn.execute(
+                    "SELECT subject_id, status FROM records"
+                    " WHERE deleted_at='' AND media_type=? AND status IN ('done','wish')",
+                    (media_type,),
+                ).fetchall()
+        except Exception:
+            return {}
+        result: dict[str, str] = {}
+        for row in rows:
+            subject_id = str(row[0])
+            status = str(row[1])
+            if result.get(subject_id) != 'done':
+                result[subject_id] = status
+        return result
+
+    def _populate(self) -> None:
+        entries = top250.items(self.media_type)
+        self.table.setRowCount(len(entries))
+        if not entries:
+            self.table.setRowCount(1)
+            msg = '正在拉取豆瓣 Top250 榜单，请稍候…' if not self._auto_refreshed else '榜单缓存尚未就绪，可点击右上角「立即刷新」。'
+            placeholder = QTableWidgetItem(msg)
+            placeholder.setFlags(Qt.NoItemFlags)
+            self.table.setItem(0, 1, placeholder)
+            if not self._auto_refreshed:
+                self._auto_refreshed = True
+                self._start_refresh()
+            return
+        current_row = -1
+        text_color = QColor('#e8eaed') if isDarkTheme() else QColor('#1c1917')
+        for row, entry in enumerate(entries):
+            subject_id = str(entry.get('id') or '')
+            rank_item = QTableWidgetItem(f"{entry['rank']:02d}")
+            rank_item.setTextAlignment(Qt.AlignCenter)
+            rank_item.setData(Qt.UserRole, subject_id)
+            status = self._status.get(subject_id, '')
+            highlighted = bool(self._subject_id and subject_id == self._subject_id)
+            name_item = QTableWidgetItem('')
+            name_item.setData(Qt.UserRole, entry['title'])
+            name_item.setData(Qt.UserRole + 1, status)
+            name_item.setData(Qt.UserRole + 2, highlighted)
+            name_item.setToolTip(entry['title'])
+            score_item = QTableWidgetItem(
+                f"{entry['rating']:.1f}" if entry['rating'] else '')
+            score_item.setTextAlignment(Qt.AlignCenter)
+            url = entry.get('url') or ''
+            link_item = QTableWidgetItem('豆瓣链接' if url else '')
+            link_item.setToolTip(url)
+            link_item.setForeground(QColor(self._link_color))
+            link_item.setTextAlignment(Qt.AlignCenter)
+            link_item.setData(Qt.UserRole, url)
+            for cell in (rank_item, name_item, score_item):
+                cell.setForeground(text_color)
+            for column, cell in enumerate((rank_item, name_item, score_item, link_item)):
+                self.table.setItem(row, column, cell)
+            if highlighted:
+                current_row = row
+        if current_row >= 0:
+            self.table.selectRow(current_row)
+            self.table.scrollToItem(self.table.item(current_row, 1))
+
+    def _start_refresh(self) -> None:
+        if self._refresh_worker is not None and self._refresh_worker.isRunning():
+            return
+        self.refresh_btn.setEnabled(False)
+        self.refresh_btn.setText('刷新中…')
+        self._refresh_worker = _Top250RefreshWorker(self)
+        self._refresh_worker.finished_refresh.connect(self._on_refresh_finished)
+        self._refresh_worker.start()
+
+    def _on_refresh_finished(self, ok: bool) -> None:
+        self.refresh_btn.setEnabled(True)
+        self.refresh_btn.setText('立即刷新')
+        self._status = self._load_status(self.db, self.media_type)
+        self._populate()
+        if not ok and not top250.items(self.media_type):
+            placeholder = self.table.item(0, 1)
+            if placeholder is not None:
+                placeholder.setText('榜单拉取未完成（可能受豆瓣限流），请稍后点击「立即刷新」。')
+
+    def _on_cell_clicked(self, row: int, column: int) -> None:
+        if column == 3:
+            self._open_row(row)
+
+    def _on_cell_double_clicked(self, row: int, column: int) -> None:
+        if column == 3:
+            return
+        rank_item = self.table.item(row, 0)
+        subject_id = str(rank_item.data(Qt.UserRole) or '') if rank_item is not None else ''
+        if self.db is not None and subject_id:
+            record = self.db.find_record_any(self.media_type, subject_id)
+            if record is not None:
+                if open_record_detail(self.db, record, self.window()):
+                    self._record_changed = True
+                    self._status = self._load_status(self.db, self.media_type)
+                    self._populate()
+                return
+        self._open_row(row)
+
+    def _open_row(self, row: int) -> None:
+        item = self.table.item(row, 3)
+        if item is None:
+            return
+        url = str(item.data(Qt.UserRole) or '')
+        if url:
+            QDesktopServices.openUrl(QUrl(url))
+
+    def done(self, result: int) -> None:  # noqa: N802 - Qt 命名
+        if self._refresh_worker is not None and self._refresh_worker.isRunning():
+            self._refresh_worker.requestInterruption()
+            self._refresh_worker.wait(1500)
+        super().done(result)
+
+
+def open_top250(parent=None, media_type: str = 'movie', subject_id: str = '',
+                db: Database = None) -> None:
+    dialog = Top250Dialog(parent, media_type, subject_id, db=db)
+    dialog.exec()
+    if dialog._record_changed and parent is not None:
+        win = parent.window()
+        if hasattr(win, 'mark_pages_dirty'):
+            win.mark_pages_dirty(
+                'movie_page', 'book_page', 'doulist_page', 'plan_page', 'report_page',
+            )
+            current = win.stackedWidget.currentWidget() if hasattr(win, 'stackedWidget') else None
+            if current is not None and hasattr(current, 'refresh_if_dirty'):
+                current.refresh_if_dirty()
 
 
 def open_item_detail(db: Database, item, parent=None, source_text: str = '') -> None:

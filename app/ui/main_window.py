@@ -386,7 +386,7 @@ class MainWindow(FluentWindow):
         if data_page is not None:
             data_page.refresh_sync()
             # 恢复后自动补全缺失的封面 / 页数 / 时长（后台线程 + 悬浮进度）。
-            data_page.auto_backfill(restored=True)
+            data_page.auto_backfill(restored=True, silent=False)
         InfoBar.success(
             '已自动同步云端数据',
             f"启动时检测到更新的快照，已恢复 {counts.get('records', 0)} 条记录。",
@@ -426,7 +426,7 @@ class MainWindow(FluentWindow):
     def _on_synced(self, result: dict) -> None:
         self._schedule_auto_backup(delay=5000)
         # 豆瓣收藏接口不带条目评分：同步后后台补一轮评分（顺带补页数/时长/封面）。
-        QTimer.singleShot(800, self._backfill_after_sync)
+        QTimer.singleShot(800, lambda: self._backfill_after_sync(force=True))
         self.mark_pages_dirty(
             'movie_page', 'book_page', 'kindle_page', 'doulist_page', 'plan_page', 'data_page', 'report_page',
         )
@@ -450,13 +450,13 @@ class MainWindow(FluentWindow):
         # 榜单评分回填完后，再启动一轮静默补全，剩余未覆盖条目才需要联网。
         QTimer.singleShot(600, self._backfill_after_sync)
 
-    def _backfill_after_sync(self) -> None:
+    def _backfill_after_sync(self, force: bool = False) -> None:
         try:
             from app.ui.data_page import missing_metadata_counts
             if not any(missing_metadata_counts(self.db)):
                 return
             page = self._ensure_page('data_page')
-            page.auto_backfill()
+            page.auto_backfill(silent=not force)
         except Exception:
             # 补全失败不影响同步结果，用户仍可在设置页手动触发。
             pass

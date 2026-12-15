@@ -162,6 +162,12 @@ class DoulistDetailRow(QFrame):
     open_requested = Signal(object)
     plan_requested = Signal(object)
 
+    def _open_top250(self) -> None:
+        from app.ui.dialogs import open_top250
+        open_top250(self.window(), self.item['media_type'],
+                    str(self.item['subject_id']),
+                    db=getattr(self, '_database', None))
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         QTimer.singleShot(0, self._reelide)
@@ -222,7 +228,8 @@ class DoulistDetailRow(QFrame):
         top_rank = rank_of(item['media_type'], item['subject_id'])
         if top_rank:
             badge = BadgeLabel('TOP250', self)
-            badge.setToolTip(f'豆瓣 Top250 第 {top_rank} 名')
+            badge.setToolTip(f'豆瓣 Top250 第 {top_rank} 名（点击查看榜单）')
+            badge.clicked.connect(self._open_top250)
             title_row.addWidget(badge, 0, Qt.AlignVCenter)
         title_row.addStretch(1)
         info.addLayout(title_row)
@@ -621,6 +628,7 @@ class DoulistPage(QWidget):
                 row = DoulistDetailRow(
                     item, word_counts, movie_intros, self.detail_container,
                     record_intros=record_intros)
+                row._database = self.db
                 row.edit_requested.connect(self.edit_item_meta)
                 row.open_requested.connect(self.open_item)
                 row.plan_requested.connect(self.add_item_to_plan)

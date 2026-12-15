@@ -349,7 +349,22 @@ FAIL_COUNTS_KEY = 'backfill_fail_counts'
 _MAX_FAILS_BEFORE_SKIP = 3
 _MAX_ITEMS_PER_ROUND = 40
 _COOLDOWN_SECONDS = 20 * 60
+# 启动/定时静默补全的冷却：跨重启持久化，避免每次打开应用都为同几条抓不到的数据反复请求。
+SILENT_COOLDOWN_KEY = 'backfill_cooldown_until'
+SILENT_COOLDOWN_SECONDS = 6 * 3600
 _RATE_LIMIT_UNTIL = 0.0
+
+
+def _set_silent_cooldown(db: Database, seconds: float) -> None:
+    db.set_setting(SILENT_COOLDOWN_KEY, str(int(time.time() + seconds)))
+
+
+def _silent_cooldown_active(db: Database) -> bool:
+    try:
+        until = float(db.get_setting(SILENT_COOLDOWN_KEY) or 0)
+    except (TypeError, ValueError):
+        until = 0.0
+    return time.time() < until
 
 
 def _read_skip(db: Database, key: str) -> set:
@@ -561,6 +576,7 @@ class BackfillWorker(QThread):
         if blocked:
             global _RATE_LIMIT_UNTIL
             _RATE_LIMIT_UNTIL = time.monotonic() + _COOLDOWN_SECONDS
+            _set_silent_cooldown(self.db, SILENT_COOLDOWN_SECONDS)
         if dead:
             _write_skip(self.db, RATING_SKIP_KEY, dead)
         _record_failures(self.db, 'rating', RATING_SKIP_KEY, retry_failed, ok_keys)
@@ -624,6 +640,7 @@ class BackfillWorker(QThread):
         if blocked:
             global _RATE_LIMIT_UNTIL
             _RATE_LIMIT_UNTIL = time.monotonic() + _COOLDOWN_SECONDS
+            _set_silent_cooldown(self.db, SILENT_COOLDOWN_SECONDS)
         if dead:
             _write_skip(self.db, SUMMARY_SKIP_KEY, dead)
         _record_failures(self.db, 'summary', SUMMARY_SKIP_KEY, retry_failed, ok_keys)
@@ -1198,6 +1215,13 @@ class DataPage(QWidget):
             return
         if silent and time.monotonic() < _RATE_LIMIT_UNTIL:
             return
+        if silent and _silent_cooldown_active(self.db):
+            return
+        if not silent:
+            try:
+                self.db.delete_setting(SILENT_COOLDOWN_KEY)
+            except Exception:
+                pass
         seed_from_doulist_items(self.db)
         covers, pages, durations, ratings, summaries = missing_metadata_counts(self.db)
         if not (covers or pages or durations or ratings or summaries):
@@ -1234,7 +1258,7 @@ class DataPage(QWidget):
             self.backfill_progress.setValue(min(index, total))
         if self._backfill_tip is not None:
             self._backfill_tip.setContent(text)
-        if getattr(self, '_backfill_reason', 'import') == 'restore':
+        if getattr(self, '_backfill_reason', 'import') in ('restore', 'auto'):
             self.sync_status.setText(text)
         else:
             self.excel_status.setText(text)
@@ -1254,6 +1278,18 @@ class DataPage(QWidget):
         self.backfill_progress.setRange(0, 1)
         if not restore:
             self.excel_status.setText('导出文件默认保存在 output/exports。')
+        if reason == 'auto':
+            # 启动/定时补全保持静默：只更新同步卡片，不弹 InfoBar。
+            # 有失败或正在限流冷却期内都写入 6 小时冷却；全部成功才清除。
+            if failed > 0 or time.monotonic() < _RATE_LIMIT_UNTIL:
+                _set_silent_cooldown(self.db, SILENT_COOLDOWN_SECONDS)
+            else:
+                self.db.delete_setting(SILENT_COOLDOWN_KEY)
+            self.refresh()
+            self.records_changed.emit()
+            return
+        if failed > 0:
+            _set_silent_cooldown(self.db, SILENT_COOLDOWN_SECONDS)
         self.refresh()
         self.records_changed.emit()
         parts = []
@@ -1524,7 +1560,7 @@ class DataPage(QWidget):
                 '笔记合并未完成', str(result['notes_error']), parent=self,
                 position=InfoBarPosition.TOP, duration=7000,
             )
-        self.auto_backfill(restored=True)
+        self.auto_backfill(restored=True, silent=False)
         QTimer.singleShot(0, self._show_conflicts)
 
     def open_data_dir(self) -> None:

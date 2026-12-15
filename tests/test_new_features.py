@@ -50,6 +50,21 @@ class Top250CacheTests(unittest.TestCase):
         self.assertEqual(top250.rank_of('movie', 'missing'), 0)
         self.assertFalse(top250._stale())
 
+    def test_items_list(self) -> None:
+        self._write({
+            'version': top250.CACHE_VERSION,
+            'fetched_at': '2099-01-01 00:00:00',
+            'movie': {'1': 1},
+            'movie_items': [
+                {'rank': 2, 'id': '2', 'title': '乙', 'url': '', 'rating': 9.0},
+                {'rank': 1, 'id': '1', 'title': '甲', 'url': 'https://x', 'rating': 9.5},
+            ],
+        })
+        entries = top250.items('movie')
+        self.assertEqual([item['rank'] for item in entries], [1, 2])
+        self.assertEqual(entries[0]['title'], '甲')
+        self.assertAlmostEqual(entries[0]['rating'], 9.5, places=1)
+
     def test_old_cache_is_stale(self) -> None:
         self._write({'version': 1, 'fetched_at': '2099-01-01 00:00:00',
                      'movie': {}, 'book': {}})

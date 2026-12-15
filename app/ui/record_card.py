@@ -400,7 +400,8 @@ class RecordCard(CardWidget):
         top_rank = rank_of(record['media_type'], record['subject_id'])
         if top_rank:
             top_badge = BadgeLabel('TOP250', self)
-            top_badge.setToolTip(f'豆瓣 Top250 第 {top_rank} 名')
+            top_badge.setToolTip(f'豆瓣 Top250 第 {top_rank} 名（点击查看榜单）')
+            top_badge.clicked.connect(self._open_top250)
             self.top_badge = top_badge
             top.addWidget(top_badge, 0, Qt.AlignVCenter)
         else:
@@ -515,6 +516,12 @@ class RecordCard(CardWidget):
         if len(text) >= 10 and text[4] == '-' and text[7] == '-':
             return text[5:10]
         return text or '未设置'
+
+    def _open_top250(self) -> None:
+        from app.ui.dialogs import open_top250
+        open_top250(self.window(), self.record['media_type'],
+                    str(self.record['subject_id']),
+                    db=getattr(self.window(), 'db', None))
 
     @staticmethod
     def _rating_text(record) -> str:
@@ -669,11 +676,12 @@ class RecordCard(CardWidget):
         top_rank = rank_of(record['media_type'], record['subject_id'])
         if top_rank and self.top_badge is None:
             self.top_badge = BadgeLabel('TOP250', self)
+            self.top_badge.clicked.connect(self._open_top250)
             self._top_row.insertWidget(1, self.top_badge, 0, Qt.AlignVCenter)
         if self.top_badge is not None:
             self.top_badge.setVisible(bool(top_rank))
             self.top_badge.setToolTip(
-                f'豆瓣 Top250 第 {top_rank} 名' if top_rank else '')
+                f'豆瓣 Top250 第 {top_rank} 名（点击查看榜单）' if top_rank else '')
         self.date_label.setText(
             self._short_date(record['effective_date'] or record['marked_date'])
         )

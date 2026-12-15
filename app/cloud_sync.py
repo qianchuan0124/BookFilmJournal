@@ -85,6 +85,7 @@ LOCAL_SETTING_KEYS = (
     'rating_skip_ids',
     'cover_skip_ids',
     'backfill_fail_counts',
+    'backfill_cooldown_until',
 )
 # 恢复时会用本机值覆盖回去：这些一旦丢了两端都不好恢复，或纯属本机偏好。
 PRESERVE_ON_RESTORE = (
@@ -96,6 +97,7 @@ PRESERVE_ON_RESTORE = (
     'kindle_smtp_password_dpapi',
     'apple_annotations_path', 'apple_library_path',
     'summary_skip_ids', 'rating_skip_ids', 'cover_skip_ids', 'backfill_fail_counts',
+    'backfill_cooldown_until',
 )
 
 SETTING_DIR = 'cloud_sync_dir'
