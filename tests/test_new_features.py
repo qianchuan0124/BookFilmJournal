@@ -9,6 +9,9 @@ from app import top250
 from app.cloud_sync import _capture_intro_rating, _restore_intro_rating
 from app.db import Database
 from app.ui.formatting import display_title, item_summary
+from app.reports import (
+    ReportItem, _display_text, _render_featured, _render_highlights, _render_quotes,
+)
 
 
 class FormattingTests(unittest.TestCase):
@@ -157,6 +160,81 @@ class SummaryAndOrderTests(unittest.TestCase):
         d_items = self.db.doulist_items(doulist_id)
         self.assertEqual(item_summary(d_items[0]), '来自计划表的265字完整简介')
 
+
+class ExportNameTests(unittest.TestCase):
+    def test_note_export_file_name_and_heading(self):
+        from app.ui.formatting import export_markdown_name
+        self.assertEqual(
+            export_markdown_name('我与地坛 / Wo Yu Di Tan', date='2026-12-16'),
+            '我与地坛 - 2026-12-16.md')
+        self.assertEqual(
+            export_markdown_name('A/B:测试?', date='2026-12-16'),
+            'A B 测试 - 2026-12-16.md')
+        self.assertEqual(
+            export_markdown_name('', 'book-notes', date='2026-12-16'),
+            'book-notes - 2026-12-16.md')
+
+
+class ReportTextTests(unittest.TestCase):
+    def test_summary_fallback_and_no_duplicate_sections(self) -> None:
+        items = [
+            ReportItem(1, '1', '甲', '', 5, '2026-01-01', '', '', ''),
+            ReportItem(2, '2', '乙', '', 4, '2026-01-02', '短评乙', '', ''),
+            ReportItem(3, '3', '丙', '', 4, '2026-01-03', '', '', ''),
+            ReportItem(4, '4', '丁', '', 3, '2026-01-04', '短评丁', '', ''),
+        ]
+        items[0].summary = '豆瓣简介甲'
+        items[2].summary = '豆瓣简介丙'
+        self.assertEqual(_display_text(items[0]), '豆瓣简介甲')
+        featured_html = _render_featured(items[0], 'movie', Path('.'))
+        self.assertIn('豆瓣简介甲', featured_html)
+
+        highlights_html, used_ids, used_texts = _render_highlights(
+            items, 'month', 'movie', Path('.'))
+        self.assertIn(1, used_ids)
+        # 本期最佳、首看、收官、最长短评之间按记录去重
+        self.assertEqual(len(used_ids), len(set(used_ids)))
+        self.assertNotIn('甲', highlights_html)
+
+        quotes_html = _render_quotes(
+            items, exclude_ids={1} | used_ids,
+            exclude_texts=used_texts | {'豆瓣简介甲'})
+        self.assertNotIn('短评乙', quotes_html)
+        self.assertNotIn('短评丁', quotes_html)
+
+        longest_items = [
+            ReportItem(11, '11', '甲', '', 5, '2026-02-01', '', '', ''),
+            ReportItem(12, '12', '乙', '', 4, '2026-02-02', '', '', ''),
+            ReportItem(13, '13', '丙', '', 4, '2026-02-03', '短评丙', '', ''),
+            ReportItem(14, '14', '丁', '', 4, '2026-02-04', '这是最长的一条真实个人短评内容', '', ''),
+        ]
+        longest_items[0].summary = '简介甲'
+        longest_items[1].summary = '超长简介乙超长简介乙超长简介乙'
+        longest_html, _, _ = _render_highlights(
+            longest_items, 'month', 'movie', Path('.'))
+        longest_part = longest_html.split('最长短评', 1)[1]
+        self.assertNotIn('超长简介乙', longest_part)
+        self.assertNotIn('简介甲', longest_part)
+        self.assertIn('短评', longest_part)
+        # 只有简介没有短评的记录不参与精选短评 / 最长短评
+        self.assertNotIn('豆瓣简介丙', quotes_html)
+        all_quotes = _render_quotes(items)
+        self.assertNotIn('豆瓣简介甲', all_quotes)
+        self.assertNotIn('豆瓣简介丙', all_quotes)
+        self.assertIn('短评乙', all_quotes)
+
+        # 重复短评先按质量排序再去重，保留评分更高的记录
+        dup = [
+            ReportItem(21, '21', '低分', '', 2, '2026-03-01', '同一段话', '', ''),
+            ReportItem(22, '22', '高分', '', 5, '2026-03-02', '同一段话', '', ''),
+        ]
+        dup_html = _render_quotes(dup)
+        self.assertEqual(dup_html.count('quote-card'), 1)
+        self.assertIn('高分', dup_html)
+        self.assertNotIn('低分', dup_html)
+        # exclude_texts 传入未归一化文本（含空白/大小写）也能去重
+        spaced = [ReportItem(23, '23', '丙', '', 4, '2026-03-03', 'Note  Text', '', '')]
+        self.assertNotIn('Note  Text', _render_quotes(spaced, exclude_texts={'note text'}))
 
 if __name__ == '__main__':
     unittest.main()

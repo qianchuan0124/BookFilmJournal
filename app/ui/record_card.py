@@ -4,7 +4,7 @@ from functools import lru_cache
 from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal
+from PySide6.QtCore import QObject, QRunnable, QSize, QTimer, Qt, QThreadPool, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout
 
@@ -83,9 +83,30 @@ def _apply_tone(label: QLabel) -> None:
     label.setStyleSheet(f'color:{hex_color}; background:transparent;')
 
 
+class _ClickableLabel(QLabel):
+    clicked = Signal()
+
+    def _emit_clicked(self) -> None:
+        self.clicked.emit()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.button() == Qt.LeftButton:
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.button() == Qt.LeftButton and self.rect().contains(
+                event.position().toPoint()):
+            event.accept()
+            QTimer.singleShot(0, self, self._emit_clicked)
+            return
+        super().mouseReleaseEvent(event)
+
+
 def _text_label(parent, text: str, size: int = 12, weight=QFont.Weight.Normal,
-                tone: str = 'muted', colors=None) -> QLabel:
-    label = QLabel(text, parent)
+                tone: str = 'muted', colors=None, clickable: bool = False) -> QLabel:
+    label = (_ClickableLabel if clickable else QLabel)(text, parent)
     font = QFont(label.font())
     font.setPixelSize(size)
     font.setWeight(weight)
@@ -435,10 +456,14 @@ class RecordCard(CardWidget):
         self.stats_label = stats_label
         meta.addWidget(stats_label, 1)
 
-        note_label = _text_label(self, '', size=11, tone='gold')
+        note_label = _text_label(self, '', size=11, tone='gold', clickable=True)
         note_label.setVisible(self.note_count > 0)
         if self.note_count > 0:
             note_label.setText(f'{self.note_count} 条笔记')
+            note_label.setToolTip('打开查看')
+            note_label.setCursor(Qt.PointingHandCursor)
+        note_label.clicked.connect(
+            lambda: self.notes_requested.emit(int(self.record['id'])))
         self.note_label = note_label
         meta.addWidget(note_label)
         body.addLayout(meta)
@@ -666,6 +691,9 @@ class RecordCard(CardWidget):
             self.note_count = int(note_count or 0)
             self.note_label.setText(f'{self.note_count} 条笔记' if self.note_count > 0 else '')
             self.note_label.setVisible(self.note_count > 0)
+            self.note_label.setToolTip('打开查看' if self.note_count > 0 else '')
+            self.note_label.setCursor(
+                Qt.PointingHandCursor if self.note_count > 0 else Qt.ArrowCursor)
         if force_cover or (record['cover_path'] or '') != old_cover:
             self._request_cover(record['cover_path'] or '')
         self.title_text = display_title(record['title'] or '')

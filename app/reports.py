@@ -56,6 +56,16 @@ class ReportItem:
     duration: Optional[int] = None
     pages: Optional[int] = None
     word_count: int = 0
+    summary: str = ''
+
+
+def _display_text(item: ReportItem) -> str:
+    """没有短评时用豆瓣简介兜底。"""
+    return (item.comment or item.summary or '').strip()
+
+
+def _normalize_text(text: str) -> str:
+    return re.sub(r'\s+', '', text or '').lower()
 
 
 def _rank_score(item: ReportItem) -> float:
@@ -147,6 +157,7 @@ def _load_items(db: Database, media_type: str, month: Optional[str] = None,
             rating=int(row['rating'] or 0),
             date=row['effective_date'] or row['marked_date'],
             comment=row['comment'] or '',
+            summary=row['summary'] or '',
             cover=row['cover_path'] or '',
             cover_url=row['cover_url'] or '',
             media_type=media_type,
@@ -258,7 +269,7 @@ def _render_top5(items: list[ReportItem], media_type: str, report_dir: Path) -> 
 def _render_featured(item: ReportItem, media_type: str, report_dir: Path) -> str:
     cover = _cover_src(item, report_dir)
     tag = '5 STAR' if item.rating == 5 else (f'{item.rating} STAR' if item.rating else 'UNRATED')
-    text = item.comment or ''
+    text = _display_text(item)
     comment = f'<p class="featured-comment">{e(short(text, 140))}</p>' if text else ''
     return f'''      <div class="featured-card">
         <span class="featured-tag">{tag} · 本期最佳</span>
@@ -271,19 +282,38 @@ def _render_featured(item: ReportItem, media_type: str, report_dir: Path) -> str
       </div>'''
 
 
-def _render_highlights(items: list[ReportItem], scope: str, media_type: str, report_dir: Path) -> str:
+def _render_highlights(items: list[ReportItem], scope: str, media_type: str,
+                       report_dir: Path):
+    """本期首/收官/最长短评：避开「本期最佳」，三者之间也不重复。"""
     featured = items[0]
+    used_ids = {featured.record_id}
+    used_texts = set()
+    featured_text = _normalize_text(_display_text(featured))
+    if featured_text:
+        used_texts.add(featured_text)
 
-    def distinct(candidates: list[ReportItem], used: set[int]) -> ReportItem:
+    def pick(candidates: list[ReportItem]):
         for candidate in candidates:
-            if candidate.record_id not in used:
-                return candidate
-        return candidates[0]
+            if candidate.record_id in used_ids:
+                continue
+            text = _normalize_text(_display_text(candidate))
+            if text and text in used_texts:
+                continue
+            used_ids.add(candidate.record_id)
+            if text:
+                used_texts.add(text)
+            return candidate
+        return None
 
-    first = distinct(sorted(items, key=lambda x: (x.date, -_rank_score(x))), {featured.record_id})
-    last = distinct(sorted(items, key=lambda x: (x.date, _rank_score(x)), reverse=True), {featured.record_id})
-    comments = [item for item in sorted(items, key=lambda x: (_comment_length(x.comment), x.rating, x.date), reverse=True) if _comment_length(item.comment) > 0]
-    longest = distinct(comments, {featured.record_id}) if comments else featured
+    first = pick(sorted(items, key=lambda x: (x.date, -_rank_score(x))))
+    last = pick(sorted(items, key=lambda x: (x.date, _rank_score(x)), reverse=True))
+    # 最长短评只从真正写了短评的记录里挑，简介兜底不算短评
+    comments = [item for item in sorted(
+        items,
+        key=lambda x: (_comment_length(x.comment), x.rating, x.date),
+        reverse=True,
+    ) if _comment_length(item.comment) > 0]
+    longest = pick(comments) if comments else None
     verb = '读' if media_type == 'book' else '看'
     if scope == 'month':
         labels = (f'本期首{verb}', '本期收官', '最长短评')
@@ -293,8 +323,10 @@ def _render_highlights(items: list[ReportItem], scope: str, media_type: str, rep
         labels = ('首次记录', '最近记录', '最长短评')
     cards = []
     for label, item in zip(labels, (first, last, longest)):
+        if item is None:
+            continue
         cover = _cover_src(item, report_dir)
-        text = item.comment or ''
+        text = _display_text(item)
         meta_parts = [dot_date(item.date)]
         if media_type == 'book':
             meta_parts.append(format_book_stats(item.pages, item.word_count))
@@ -311,7 +343,7 @@ def _render_highlights(items: list[ReportItem], scope: str, media_type: str, rep
           <p>{e(short(text, 100))}</p>
         </div>
       </article>''')
-    return '\n'.join(cards)
+    return '\n'.join(cards), used_ids, used_texts
 
 
 def _render_calendar_month(items: list[ReportItem], month: str, report_dir: Path) -> str:
@@ -399,21 +431,44 @@ def _render_decades(items: list[ReportItem], media_type: str) -> str:
     return f'<div class="decade-bar">{segments}</div><div class="decade-legend">{legend}</div><p class="prefs-note">{note}</p>'
 
 
-def _render_quotes(items: list[ReportItem]) -> str:
-    quotes = sorted(
-        [item for item in items if _comment_length(item.comment) > 0],
-        key=lambda x: (_comment_length(x.comment), x.rating, x.date),
+def _render_quotes(items: list[ReportItem], exclude_ids=None,
+                   exclude_texts=None) -> str:
+    excluded = set(exclude_ids or ())
+    seen_texts = {
+        _normalize_text(text) for text in (exclude_texts or ()) if _normalize_text(text)
+    }
+    candidates = []
+    for item in items:
+        if item.record_id in excluded:
+            continue
+        # 没有个人短评的记录不参与精选短评（简介只用于展示兜底）
+        text = (item.comment or '').strip()
+        if _comment_length(text) <= 0:
+            continue
+        candidates.append((item, text))
+    # 先按质量排序再去重，重复文本保留评分/日期更好的那条
+    candidates.sort(
+        key=lambda pair: (_comment_length(pair[1]), pair[0].rating, pair[0].date),
         reverse=True,
-    )[:6]
+    )
+    quotes = []
+    for item, text in candidates:
+        normalized = _normalize_text(text)
+        if normalized in seen_texts:
+            continue
+        seen_texts.add(normalized)
+        quotes.append((item, text))
+        if len(quotes) >= 6:
+            break
     if not quotes:
         return '<p class="panel-empty">还没有短评。</p>'
     cards = ''.join(
         f'''      <article class="quote-card">
         <span class="quote-mark">“</span>
-        <p class="quote-text" title="{e(item.comment)}">{e(item.comment)}</p>
+        <p class="quote-text" title="{e(text)}">{e(text)}</p>
         <div class="quote-foot"><span class="quote-source" title="{e(item.title)}">{e(display_title(item.title))}</span><span class="quote-date">{dot_date(item.date)}</span><span class="quote-stars">{stars(item.rating)}</span></div>
       </article>'''
-        for item in quotes
+        for item, text in quotes
     )
     return cards
 
@@ -893,7 +948,7 @@ def generate_report(db: Database, media_type: str, scope: str, month: Optional[s
         )
     else:
         calendar = _render_calendar_years(items, noun, report_dir)
-    comment_count = sum(1 for item in items if item.comment)
+    comment_count = sum(1 for item in items if _comment_length(item.comment) > 0)
     result_wall = ''
     poster_section = ''
     if len(items) >= POSTER_MIN_ITEMS:
@@ -925,6 +980,13 @@ def generate_report(db: Database, media_type: str, scope: str, month: Optional[s
             f'    {poster_wall}\n'
             '  </section>\n'
         )
+    highlights_html, highlight_ids, highlight_texts = _render_highlights(
+        ranked, scope, media_type, report_dir)
+    quotes_html = _render_quotes(
+        items,
+        exclude_ids={featured.record_id} | highlight_ids,
+        exclude_texts=highlight_texts | {_normalize_text(_display_text(featured))},
+    )
     content = _HTML_TEMPLATE.substitute(
         theme=theme,
         theme_css=_LIGHT_THEME_CSS if theme == 'light' else '',
@@ -936,7 +998,7 @@ def generate_report(db: Database, media_type: str, scope: str, month: Optional[s
         kpis=_render_kpis(items, media_type, scope),
         featured=_render_featured(featured, media_type, report_dir),
         top5=_render_top5(ranked, media_type, report_dir),
-        highlights=_render_highlights(ranked, scope, media_type, report_dir),
+        highlights=highlights_html,
         count=len(items),
         noun=noun,
         poster_section=poster_section,
@@ -946,7 +1008,7 @@ def generate_report(db: Database, media_type: str, scope: str, month: Optional[s
         tags=_render_tags(items, media_type),
         decades=_render_decades(items, media_type),
         comment_count=comment_count,
-        quotes=_render_quotes(items),
+        quotes=quotes_html,
         exported_at=datetime.now().astimezone().isoformat(timespec='seconds'),
     )
     html_path.write_text(content, encoding='utf-8')

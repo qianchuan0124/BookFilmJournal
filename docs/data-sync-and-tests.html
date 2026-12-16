@@ -111,7 +111,7 @@
 <body>
 <div class="wrap">
 <h1>书影记录 · 数据结构与单元测试</h1>
-<p class="sub">SQLite 主库（17 张表 / 17 个索引） · 云快照与 iOS v1.3 侧车 · 本地书库 / Kindle / 图书笔记 · 本机隔离 · 问题复盘与 unittest（51 项）</p>
+<p class="sub">SQLite 主库（17 张表 / 17 个索引） · 云快照与 iOS v1.3 侧车 · 本地书库 / Kindle / 图书笔记 · 本机隔离 · 问题复盘与 unittest（53 项）</p>
 
 <div class="tabs">
   <button type="button" class="active" onclick="show(0)">① 存储总览</button>
@@ -792,7 +792,7 @@
   <h2>自动化单元测试概览</h2>
   <div class="stat-row">
     <div class="stat"><b>2</b><span>unittest 测试文件</span></div>
-    <div class="stat"><b>51</b><span>自动化测试用例</span></div>
+    <div class="stat"><b>53</b><span>自动化测试用例</span></div>
     <div class="stat"><b>0</b><span>额外测试框架依赖</span></div>
     <div class="stat"><b>CI</b><span>已接入编译与单测</span></div>
   </div>
@@ -803,7 +803,7 @@
 .venv/bin/python -m compileall -q app main.py packaging tools tests</pre>
   </div>
 
-  <h2>已沉淀的问题场景与回归用例（51 项）</h2>
+  <h2>已沉淀的问题场景与回归用例（53 项）</h2>
   <div class="tbl-grid">
     <!-- Group A: Kindle 标注与 EPUB 解析 -->
     <div class="group-h"><span class="dot-badge" style="background:#58a6ff"></span><span>Kindle 标注与 EPUB 解析</span><span class="group-count">3 项</span></div>
@@ -1039,7 +1039,7 @@
     </div>
   </div>
 
-  <div class="note safe"><b>当前覆盖与边界</b>：<code>tests/test_kindle.py</code>（34 项）、<code>tests/test_reports_and_poster_wall.py</code>（8 项，其中 1 项在无 PySide6 时跳过）与 <code>tests/test_new_features.py</code>（9 项）共 <b>51 个自动化用例</b>（标准库 <code>unittest</code>，无需网络）。涉及真实硬件或操作系统特性的场景——如 Kindle USB 挂载与弹出、macOS Keychain / Windows DPAPI 凭据读写、SMTP 外网投递、PySide6 窗口交互与安装包构建——由手工验证与 GitHub Actions 构建流水线补充覆盖。</div>
+  <div class="note safe"><b>当前覆盖与边界</b>：<code>tests/test_kindle.py</code>（34 项）、<code>tests/test_reports_and_poster_wall.py</code>（8 项，其中 1 项在无 PySide6 时跳过）与 <code>tests/test_new_features.py</code>（11 项）共 <b>53 个自动化用例</b>（标准库 <code>unittest</code>，无需网络）。涉及真实硬件或操作系统特性的场景——如 Kindle USB 挂载与弹出、macOS Keychain / Windows DPAPI 凭据读写、SMTP 外网投递、PySide6 窗口交互与安装包构建——由手工验证与 GitHub Actions 构建流水线补充覆盖。</div>
 </div>
 </div>
 

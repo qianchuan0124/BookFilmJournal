@@ -17,6 +17,7 @@ from app.kindle.clippings import kind_label
 from app.ui.frameless import (
     DragHeader, close_button as make_close_button, header_style, make_frameless,
 )
+from app.ui.formatting import display_title, export_markdown_name
 from app.ui.styles import apply_dialog_theme, search_edit_style
 
 
@@ -132,15 +133,22 @@ class KindleClippingsDialog(QDialog):
                 position=InfoBarPosition.TOP_RIGHT, duration=3000,
             )
             return
-        path, _ = QFileDialog.getSaveFileName(
-            self, '导出 Kindle 笔记', 'kindle-notes.md', 'Markdown (*.md)',
-        )
-        if not path:
-            return
         grouped: dict[str, list] = {}
         for row in rows:
             grouped.setdefault(str(row['title'] or '未命名'), []).append(row)
-        lines = ['# Kindle 笔记', '', f'导出时间：{datetime.now().strftime("%Y-%m-%d %H:%M")}', '']
+        book_title = ''
+        if len(grouped) == 1:
+            only_title = next(iter(grouped))
+            book_title = display_title(only_title if only_title != '未命名' else '')
+        path, _ = QFileDialog.getSaveFileName(
+            self, '导出 Kindle 笔记',
+            export_markdown_name(book_title, 'kindle-notes'),
+            'Markdown (*.md)',
+        )
+        if not path:
+            return
+        heading = f'# {book_title} 笔记' if book_title else '# Kindle 笔记'
+        lines = [heading, '', f'导出时间：{datetime.now().strftime("%Y-%m-%d %H:%M")}', '']
         for title, entries in grouped.items():
             authors = next((str(row['authors'] or '') for row in entries if row['authors']), '')
             lines.extend([f'## {title}', ''])

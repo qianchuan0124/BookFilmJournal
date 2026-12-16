@@ -17,6 +17,7 @@ from app.db import Database
 from app.ui.frameless import (
     DragHeader, close_button as make_close_button, header_style, make_frameless,
 )
+from app.ui.formatting import display_title, export_markdown_name
 from app.ui.note_card import make_note_card
 from app.ui.note_edit_dialog import NoteEditDialog
 from app.ui.styles import apply_dialog_theme, search_edit_style
@@ -204,12 +205,15 @@ class BookNotesDialog(QDialog):
     def _export(self) -> None:
         if not self.visible_items:
             return
+        book_title = display_title(self.title or '').strip()
         path, _ = QFileDialog.getSaveFileName(
-            self, '导出笔记', 'book-notes.md', 'Markdown (*.md)',
+            self, '导出笔记', export_markdown_name(book_title, 'book-notes'),
+            'Markdown (*.md)',
         )
         if not path:
             return
-        lines = ['# 笔记', '', f'导出时间：{datetime.now().strftime("%Y-%m-%d %H:%M")}', '']
+        heading = f'# {book_title} 笔记' if book_title else '# 笔记'
+        lines = [heading, '', f'导出时间：{datetime.now().strftime("%Y-%m-%d %H:%M")}', '']
         for item in self.visible_items:
             text = str(item.get('text') or '').strip()
             note = str(item.get('note') or '').strip()

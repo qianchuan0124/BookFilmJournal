@@ -1,4 +1,5 @@
 """界面展示用的文本格式化。"""
+from datetime import datetime
 import re
 
 
@@ -19,3 +20,12 @@ def item_summary(item) -> str:
             if text:
                 return text
     return ''
+
+
+def export_markdown_name(title: str, fallback: str = '笔记', date: str = '') -> str:
+    """笔记导出文件名：`书名 - 日期.md`（清洗文件名非法字符）。"""
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', ' ', display_title(title))
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip().strip('.')
+    cleaned = cleaned[:80].strip().strip('.') or fallback
+    stamp = date or datetime.now().strftime('%Y-%m-%d')
+    return f'{cleaned} - {stamp}.md'

@@ -1341,6 +1341,9 @@ class Top250Dialog(MessageBoxBase):
         self._refresh_worker = None
         self._auto_refreshed = False
         self._record_changed = False
+        self._status_by_title: dict[str, str] = {}
+        self._subject_id_by_title: dict[str, str] = {}
+        self._subject_title = self._lookup_subject_title(db, self.media_type, self._subject_id)
         self._status = self._load_status(db, self.media_type)
         self.widget.setMinimumSize(780, 620)
         # 亮色模式跟主窗口一致的暖纸底色，暗色用深炭底
@@ -1501,31 +1504,71 @@ class Top250Dialog(MessageBoxBase):
             return
         self.media_type = target
         self._subject_id = ''
+        self._subject_title = ''
         self._name_delegate.set_media_type(target)
         self._status = self._load_status(self.db, target)
         self._sync_status_combo_labels()
         self._populate()
 
+    @staticmethod
+    def _norm_title(title: str) -> str:
+        text = display_title(title or '')
+        return re.sub(r'\s+', '', text).lower()
+
+    def _lookup_subject_title(self, db: Database, media_type: str, subject_id: str) -> str:
+        if db is None or not subject_id:
+            return ''
+        try:
+            with db._connect() as conn:
+                row = conn.execute(
+                    "SELECT title FROM records WHERE deleted_at='' AND media_type=?"
+                    " AND subject_id=? LIMIT 1", (media_type, subject_id)).fetchone()
+        except Exception:
+            return ''
+        return str(row[0] or '') if row else ''
+
     def _load_status(self, db: Database, media_type: str) -> dict[str, str]:
-        """本期榜单条目的本机记录状态：done=已看/已读，wish=已标记。"""
+        """本期榜单条目的本机记录状态：done=已看/已读，wish=已标记。
+
+        同一本书/影片常因版本不同 subject_id 不一致（如《我与地坛》），
+        所以同时按「归一化标题」建立兜底索引。
+        """
+        self._status_by_title = {}
+        self._subject_id_by_title = {}
         if db is None:
             return {}
         try:
             with db._connect() as conn:
                 rows = conn.execute(
-                    "SELECT subject_id, status FROM records"
+                    "SELECT subject_id, title, status FROM records"
                     " WHERE deleted_at='' AND media_type=? AND status IN ('done','wish')",
                     (media_type,),
                 ).fetchall()
         except Exception:
             return {}
         result: dict[str, str] = {}
+        titles: dict[str, str] = {}
+        title_ids: dict[str, str] = {}
         for row in rows:
             subject_id = str(row[0])
-            status = str(row[1])
+            title = self._norm_title(str(row[1] or ''))
+            status = str(row[2])
             if result.get(subject_id) != 'done':
                 result[subject_id] = status
+            if title and titles.get(title) != 'done':
+                titles[title] = status
+                title_ids[title] = subject_id
+        self._status_by_title = titles
+        self._subject_id_by_title = title_ids
         return result
+
+    def _status_for(self, subject_id: str, title: str) -> str:
+        by_id = self._status.get(subject_id, '') if subject_id else ''
+        key = self._norm_title(title)
+        by_title = self._status_by_title.get(key, '') if key else ''
+        if by_id == 'done' or by_title == 'done':
+            return 'done'
+        return by_id or by_title
 
     def _populate(self, *_) -> None:
         all_entries = top250.items(self.media_type)
@@ -1544,18 +1587,20 @@ class Top250Dialog(MessageBoxBase):
 
         done_count = sum(
             1 for entry in all_entries
-            if self._status.get(str(entry.get('id') or ''), '') == 'done'
+            if self._status_for(str(entry.get('id') or ''), entry.get('title') or '') == 'done'
         )
         self.progress_label.setText(
             f'{done_label} {done_count} / {len(all_entries)} · 双击已记录条目可查看详情，点「豆瓣 ↗」在浏览器打开'
         )
 
+        all_ids = {str(entry.get('id') or '') for entry in all_entries}
+        subject_id_in_list = bool(self._subject_id and self._subject_id in all_ids)
         query = self.search_edit.text().strip().lower()
         status_filter = self.status_combo.currentData() or 'all'
         entries = []
         for entry in all_entries:
             subject_id = str(entry.get('id') or '')
-            status = self._status.get(subject_id, '')
+            status = self._status_for(subject_id, entry.get('title') or '')
             if query and query not in entry['title'].lower():
                 continue
             if status_filter == 'done' and status != 'done':
@@ -1593,8 +1638,12 @@ class Top250Dialog(MessageBoxBase):
             else:
                 rank_item.setForeground(text_color)
 
-            status = self._status.get(subject_id, '')
-            highlighted = bool(self._subject_id and subject_id == self._subject_id)
+            status = self._status_for(subject_id, entry.get('title') or '')
+            highlighted = bool(
+                subject_id_in_list and subject_id == self._subject_id
+                or (not subject_id_in_list and self._subject_title
+                    and self._norm_title(entry.get('title') or '')
+                    == self._norm_title(self._subject_title)))
             name_item = QTableWidgetItem('')
             name_item.setData(Qt.UserRole, entry['title'])
             name_item.setData(Qt.UserRole + 1, status)
@@ -1660,9 +1709,15 @@ class Top250Dialog(MessageBoxBase):
         if column == 3:
             return
         rank_item = self.table.item(row, 0)
+        name_item = self.table.item(row, 1)
         subject_id = str(rank_item.data(Qt.UserRole) or '') if rank_item is not None else ''
-        if self.db is not None and subject_id:
-            record = self.db.find_record_any(self.media_type, subject_id)
+        if self.db is not None:
+            record = self.db.find_record_any(self.media_type, subject_id) if subject_id else None
+            if record is None and name_item is not None:
+                title_key = self._norm_title(str(name_item.data(Qt.UserRole) or ''))
+                fallback_id = self._subject_id_by_title.get(title_key, '')
+                if fallback_id:
+                    record = self.db.find_record_any(self.media_type, fallback_id)
             if record is not None:
                 if open_record_detail(self.db, record, self.window()):
                     self._record_changed = True

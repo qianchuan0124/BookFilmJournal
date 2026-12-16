@@ -15,6 +15,7 @@ from qfluentwidgets import (
 
 from app.apple_books import kind_label
 from app.db import Database
+from app.ui.formatting import display_title, export_markdown_name
 from app.ui.elided_label import ElidedTitleLabel
 from app.ui.frameless import (
     DragHeader, close_button as make_close_button, header_style, make_frameless,
@@ -419,15 +420,22 @@ class AllBookNotesDialog(QDialog):
     def _export(self) -> None:
         if not self.assets:
             return
+        single_title = ''
+        if len(self.assets) == 1:
+            single_title = str(self.assets[0].get('title') or '').strip()
+            single_title = display_title(single_title)
         path, _ = QFileDialog.getSaveFileName(
-            self, '导出图书笔记', 'book-notes.md', 'Markdown (*.md)',
+            self, '导出图书笔记',
+            export_markdown_name(single_title, 'book-notes'),
+            'Markdown (*.md)',
         )
         if not path:
             return
-        lines = ['# 图书笔记', '', f'导出时间：{datetime.now().strftime("%Y-%m-%d %H:%M")}', '']
+        heading = f'# {single_title} 笔记' if single_title else '# 图书笔记'
+        lines = [heading, '', f'导出时间：{datetime.now().strftime("%Y-%m-%d %H:%M")}', '']
         for asset in self.assets:
-            heading = str(asset.get('title') or '').strip() or '未命名'
-            lines.extend([f'## {heading}', ''])
+            asset_heading = str(asset.get('title') or '').strip() or '未命名'
+            lines.extend([f'## {asset_heading}', ''])
             for note in asset['notes']:
                 text = str(note.get('text') or '').strip()
                 note_text = str(note.get('note') or '').strip()
