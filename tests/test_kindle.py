@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import struct
 import tempfile
 import unittest
 import zipfile
@@ -11,12 +12,13 @@ from PIL import Image
 
 from app.cloud_sync import (
     LOCAL_ONLY_TABLES, LOCAL_SETTING_KEYS, PRESERVE_ON_RESTORE,
-    _device_tag, _restore_local_only_tables, _sidecar_notes_count,
-    create_snapshot, load_manifest, restore_snapshot, state_id,
+    _device_tag, _load_devices, _restore_local_only_tables, _sidecar_notes_count,
+    create_snapshot, list_snapshots, load_manifest, restore_snapshot, state_id,
 )
 from app.apple_books import import_annotations, read_annotations
 from app.book_notes import count_book_notes, count_notes_by_title, load_book_notes
 from app.db import Database
+from app.kindle.apnx import apnx_path_for, read_mobi_info, write_kindle_apnx
 from app.kindle.calibre_meta import find_local_matches, read_calibre_books
 from app.kindle.clippings import parse_clippings
 from app.kindle.device import KindleDeviceInfo
@@ -857,6 +859,163 @@ class KindleBackendTests(unittest.TestCase):
             self.assertEqual(bulk[title], count_book_notes(self.db, title=title), title)
         self.assertEqual(bulk['货币金融学（第十三版）'], 1)
         self.assertEqual(len(load_book_notes(self.db, title='货币金融学（第十三版）')), 1)
+
+    @staticmethod
+    def _build_fake_mobi_record(text_len: int, mobi_version: int,
+                                exth_entries: list[tuple[int, bytes]]) -> bytes:
+        palmdoc = struct.pack('>HHIHH', 2, 0, text_len, 1, 4096) + b'\x00' * 4
+        mobi_hdr_len = 232
+        mobi_header = bytearray(mobi_hdr_len)
+        mobi_header[0:4] = b'MOBI'
+        struct.pack_into('>IIIII', mobi_header, 4, mobi_hdr_len, 2, 65001, 1, mobi_version)
+        struct.pack_into('>I', mobi_header, 112, 0x40 if exth_entries else 0)
+        exth_body = b''.join(
+            struct.pack('>II', rec_type, 8 + len(val)) + val
+            for rec_type, val in exth_entries
+        )
+        exth = b''
+        if exth_entries:
+            exth = b'EXTH' + struct.pack('>II', 12 + len(exth_body), len(exth_entries)) + exth_body
+        return palmdoc + bytes(mobi_header) + exth
+
+    @staticmethod
+    def _build_fake_pdb(pdb_name: str, records: list[bytes]) -> bytes:
+        name_bytes = pdb_name.encode('utf-8')[:31]
+        header = bytearray(78)
+        header[:len(name_bytes)] = name_bytes
+        struct.pack_into('>H', header, 76, len(records))
+        data_offset = 78 + len(records) * 8
+        table = bytearray()
+        cursor = data_offset
+        for idx, rec in enumerate(records):
+            table += struct.pack('>I', cursor) + struct.pack('>I', idx)
+            cursor += len(rec)
+        return bytes(header) + bytes(table) + b''.join(records)
+
+    def test_apnx_generation_kf8_mobi7_dual_and_copy_to_device(self) -> None:
+        # 1. Pure KF8 (AZW3) via copy_to_device + linked Douban page count
+        kf8_rec = self._build_fake_mobi_record(
+            text_len=18400, mobi_version=8,
+            exth_entries=[(113, b'B0TESTKF81'), (501, b'EBOK')],
+        )
+        azw3_src = self.root / 'sample.azw3'
+        azw3_src.write_bytes(self._build_fake_pdb('Bai_Nian_Gu_Du', [kf8_rec, b'BODY']))
+
+        dev_root = self.root / 'KindleApnx'
+        (dev_root / 'documents').mkdir(parents=True)
+        device = KindleDeviceInfo(name='Kindle', root=str(dev_root))
+
+        dest = copy_to_device(device, azw3_src, '百年孤独_1.azw3', page_count=10)
+        apnx_file = apnx_path_for(dest)
+        self.assertEqual(apnx_file, dest.parent / '百年孤独_1.sdr' / '百年孤独_1.apnx')
+        self.assertTrue(apnx_file.is_file())
+
+        raw = apnx_file.read_bytes()
+        v1, v2, hdr_len, ch_len = struct.unpack('>HHII', raw[:12])
+        self.assertEqual((v1, v2), (1, 1))
+        self.assertEqual(hdr_len, 12 + ch_len)
+        ch = json.loads(raw[12:12 + ch_len].decode('utf-8'))
+        self.assertEqual(ch['asin'], 'B0TESTKF81')
+        self.assertEqual(ch['cdeType'], 'EBOK')
+        self.assertEqual(ch['format'], 'MOBI_8')
+        self.assertEqual(ch['acr'], 'Bai_Nian_Gu_Du')
+        n_ph, ph_len, n_pages, bits = struct.unpack('>HHHH', raw[hdr_len:hdr_len + 8])
+        self.assertEqual((n_ph, n_pages, bits), (1, 10, 32))
+        ph = json.loads(raw[hdr_len + 8:hdr_len + 8 + ph_len].decode('utf-8'))
+        self.assertEqual(ph, {'asin': 'B0TESTKF81', 'pageMap': '(1,a,1)'})
+        offsets = struct.unpack(f'>{n_pages}I', raw[hdr_len + 8 + ph_len:])
+        self.assertEqual(offsets, tuple(i * 1840 for i in range(10)))
+
+        # 2. Pure MOBI_7 omits format/acr and uses default 2300 bytes/page
+        mobi_rec = self._build_fake_mobi_record(
+            text_len=7000, mobi_version=6,
+            exth_entries=[(113, b'B0TESTMOBI'), (501, b'EBOK')],
+        )
+        mobi_path = self.root / 'legacy.mobi'
+        mobi_path.write_bytes(self._build_fake_pdb('Legacy_Book', [mobi_rec]))
+        mobi_apnx = write_kindle_apnx(mobi_path)
+        self.assertIsNotNone(mobi_apnx)
+        mraw = mobi_apnx.read_bytes()
+        _, _, mhdr, mch_len = struct.unpack('>HHII', mraw[:12])
+        mch = json.loads(mraw[12:12 + mch_len].decode('utf-8'))
+        self.assertNotIn('format', mch)
+        self.assertNotIn('acr', mch)
+        _, mph_len, m_pages, _ = struct.unpack('>HHHH', mraw[mhdr:mhdr + 8])
+        self.assertEqual(m_pages, 4)  # 0, 2300, 4600, 6900
+        self.assertEqual(
+            struct.unpack(f'>{m_pages}I', mraw[mhdr + 8 + mph_len:]),
+            (0, 2300, 4600, 6900),
+        )
+
+        # 3. Dual-MOBI follows EXTH 121 (including BOUNDARY marker) and skips unsafe ASIN to EXTH 504
+        dual_rec0 = self._build_fake_mobi_record(
+            text_len=5000, mobi_version=6,
+            exth_entries=[
+                (113, b'isbn:9780000000000'),
+                (504, b'B0DUALBOOK'),
+                (121, struct.pack('>I', 1)),
+            ],
+        )
+        dual_kf8 = self._build_fake_mobi_record(
+            text_len=12000, mobi_version=8,
+            exth_entries=[(501, b'EBOK')],
+        )
+        dual_path = self.root / 'dual.mobi'
+        dual_path.write_bytes(self._build_fake_pdb('Dual_Book', [dual_rec0, b'BOUNDARY', dual_kf8]))
+        dual_info = read_mobi_info(dual_path)
+        self.assertIsNotNone(dual_info)
+        self.assertTrue(dual_info.is_kf8)
+        self.assertEqual(dual_info.text_len, 12000)
+        self.assertEqual(dual_info.asin, 'B0DUALBOOK')
+
+        # 4. DB lookup of book pages via linked Douban record
+        rec_id = self.db.add_manual_record({
+            'media_type': 'book', 'subject_id': 'subj-apnx-1',
+            'title': '百年孤独', 'status': 'done',
+        })
+        self.db.set_book_pages('subj-apnx-1', 360, manual=True)
+        self.assertEqual(self.db.get_book_pages_for_record(rec_id), 360)
+        self.assertEqual(self.db.get_book_pages_for_record(0), 0)
+
+    def test_cloud_sync_reads_icloud_windows_conflict_copies(self) -> None:
+        sync_dir = self.root / 'iCloudSync'
+        sync_dir.mkdir()
+        snap_name = 'douban_trace_20261218_173612_ece5_manual.db'
+        snap_path = sync_dir / snap_name
+        snap_path.write_bytes(self.db.path.read_bytes())
+        # 模拟 iCloud for Windows 冲突重命名：没有原文件名，只有 (1) 后缀文件
+        (sync_dir / f'{snap_name}.ios(1).json').write_text(
+            json.dumps({'version': 1, 'bookAnnotations': 77}),
+            encoding='utf-8',
+        )
+        (sync_dir / 'devices(1).json').write_text(
+            json.dumps({
+                'ece5': {
+                    'name': 'Office-MacBook', 'platform': 'macOS',
+                    'arch': 'arm64', 'last_seen': '2026-12-18 17:36:12',
+                },
+            }),
+            encoding='utf-8',
+        )
+        (sync_dir / 'latest(1).json').write_text(
+            json.dumps({
+                'snapshot': snap_name, 'created_at': '2026-12-18 17:36:12',
+                'created_ts': 1797586572, 'tag': 'ece5', 'platform': 'macOS',
+                'device': 'Office-MacBook', 'app_version': '0.1.2', 'kind': 'manual',
+            }),
+            encoding='utf-8',
+        )
+        manifest = load_manifest(sync_dir)
+        self.assertIsNotNone(manifest)
+        self.assertEqual(manifest['snapshot'], snap_name)
+        devices = _load_devices(sync_dir)
+        self.assertEqual(devices['ece5']['name'], 'Office-MacBook')
+        snaps = list_snapshots(sync_dir)
+        self.assertEqual(len(snaps), 1)
+        self.assertTrue(snaps[0]['is_latest'])
+        self.assertEqual(snaps[0]['device'], 'Office-MacBook · macOS')
+        self.assertEqual(snaps[0]['app_version'], '0.1.2')
+        self.assertEqual(snaps[0]['counts']['book_annotations'], 77)
 
 
 if __name__ == '__main__':

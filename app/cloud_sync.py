@@ -69,6 +69,7 @@ LOCAL_SETTING_KEYS = (
     'report_theme',
     'display_avatar',
     'kindle_preset',
+    'kindle_last_import_dir',
     'kindle_auto_optimize_import',
     'kindle_auto_send_missing',
     'kindle_smtp_host',
@@ -93,7 +94,7 @@ LOCAL_SETTING_KEYS = (
 PRESERVE_ON_RESTORE = (
     'douban_cookie', 'book_library_dir', 'cloud_sync_dir',
     'sync_mode', 'theme', 'report_theme', 'display_avatar',
-    'kindle_preset', 'kindle_auto_optimize_import', 'kindle_auto_send_missing',
+    'kindle_preset', 'kindle_last_import_dir', 'kindle_auto_optimize_import', 'kindle_auto_send_missing',
     'kindle_smtp_host', 'kindle_smtp_port', 'kindle_smtp_user',
     'kindle_smtp_sender', 'kindle_smtp_receiver', 'kindle_smtp_ssl',
     'kindle_smtp_password_dpapi',
@@ -164,14 +165,58 @@ def base_dir(db) -> Optional[Path]:
     return candidates[0][1] if candidates else None
 
 
-def _has_snapshot_data(folder: Path) -> bool:
-    """目录里是否已经有快照、清单或设备登记。"""
-    if not folder.is_dir():
-        return False
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _conflict_variants(folder: Optional[Path], filename: str) -> list[Path]:
+    """查找目标文件及其云盘冲突副本（如 iCloud for Windows / OneDrive 的 name(1).json）。"""
+    if folder is None or not folder.is_dir():
+        return []
+    stem, suffix = os.path.splitext(filename)
+    pattern = re.compile(
+        rf'^{re.escape(stem)}(?:\s*\(\d+\)|\s+\d+)?{re.escape(suffix)}$',
+        re.IGNORECASE,
+    )
+    matches: list[Path] = []
     try:
         for path in folder.iterdir():
-            name = path.name
-            if name in (MANIFEST_NAME, DEVICES_NAME) or name.startswith(SNAPSHOT_PREFIX):
+            if pattern.match(path.name) and path.is_file():
+                matches.append(path)
+    except OSError:
+        return []
+    # 原文件名优先，其余按修改时间从新到旧排列
+    matches.sort(
+        key=lambda p: (
+            1 if p.name.lower() == filename.lower() else 0,
+            _safe_mtime(p),
+        ),
+        reverse=True,
+    )
+    return matches
+
+
+def _find_sidecar(snapshot_path: Path) -> Optional[Path]:
+    """定位快照对应的 .ios.json 侧车文件（兼容云盘冲突副本 .ios(1).json）。"""
+    exact = snapshot_path.with_name(snapshot_path.name + '.ios.json')
+    if exact.is_file():
+        return exact
+    variants = _conflict_variants(snapshot_path.parent, snapshot_path.name + '.ios.json')
+    return variants[0] if variants else None
+
+
+def _has_snapshot_data(folder: Path) -> bool:
+    """目录里是否已经有快照、清单或设备登记（兼容云盘冲突后缀）。"""
+    if not folder.is_dir():
+        return False
+    if _conflict_variants(folder, MANIFEST_NAME) or _conflict_variants(folder, DEVICES_NAME):
+        return True
+    try:
+        for path in folder.iterdir():
+            if path.name.startswith(SNAPSHOT_PREFIX):
                 return True
     except OSError:
         return False
@@ -304,16 +349,30 @@ def _records_updated(conn: sqlite3.Connection) -> str:
 
 
 def load_manifest(folder: Path) -> Optional[dict]:
-    path = folder / MANIFEST_NAME
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict) or not data.get('snapshot'):
-        return None
-    return data
+    """读取同步目录最新的 latest.json（兼容 iCloud for Windows 生成的 latest(1).json 等冲突副本）。"""
+    candidates = _conflict_variants(folder, MANIFEST_NAME)
+    best: Optional[dict] = None
+    best_key: tuple = (-1, '', -1)
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or not data.get('snapshot'):
+            continue
+        try:
+            created_ts = int(data.get('created_ts') or 0)
+        except (TypeError, ValueError):
+            created_ts = 0
+        key = (
+            created_ts,
+            str(data.get('created_at') or ''),
+            1 if path.name == MANIFEST_NAME else 0,
+        )
+        if key > best_key:
+            best = data
+            best_key = key
+    return best
 
 
 def _write_manifest(folder: Path, manifest: dict) -> None:
@@ -374,8 +433,9 @@ def _prune_snapshots(folder: Path) -> None:
         # 按「时间 + 同秒序号」排序，避免基础名在清理后被复用导致误删最新的快照。
         entries.sort(reverse=True)
         for _created, _seq, name in entries[keep:]:
-            # 快照本体、iOS 侧车文件（.db.ios.json）以及未下载占位一起清理。
-            for path in (folder / name, folder / f'{name}.ios.json'):
+            # 快照本体、iOS 侧车文件（含云盘冲突副本 .ios(1).json）以及未下载占位一起清理。
+            sidecars = _conflict_variants(folder, f'{name}.ios.json')
+            for path in (folder / name, folder / f'{name}.ios.json', *sidecars):
                 try:
                     path.unlink()
                 except OSError:
@@ -411,16 +471,29 @@ def device_profile() -> dict:
 
 
 def _load_devices(folder: Optional[Path]) -> dict:
+    """合并读取 devices.json 及其云盘冲突副本（如 devices(1).json），按 last_seen 保留最新设备信息。"""
     if folder is None:
         return {}
-    path = folder / DEVICES_NAME
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    merged: dict = {}
+    for path in _conflict_variants(folder, DEVICES_NAME):
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for tag, info in data.items():
+            if not isinstance(info, dict):
+                continue
+            existing = merged.get(tag)
+            if not isinstance(existing, dict):
+                merged[tag] = dict(info)
+                continue
+            new_seen = str(info.get('last_seen') or '')
+            old_seen = str(existing.get('last_seen') or '')
+            if new_seen > old_seen or (not existing.get('name') and info.get('name')):
+                merged[tag] = dict(info)
+    return merged
 
 
 def _remember_device(folder: Path) -> None:
@@ -492,7 +565,8 @@ def list_snapshots(folder: Optional[Path]) -> list[dict]:
             created_at = manifest.get('created_at') or created_at
             device = manifest.get('device') or device
         platform_label = ((manifest or {}).get('platform') if name == latest_name else '') \
-            or known.get('platform') or ''
+            or known.get('platform') \
+            or (device_profile()['platform'] if info['tag'] == own_tag else '')
         if platform_label:
             device = f'{device} · {platform_label}'
         size = 0
@@ -517,8 +591,8 @@ def list_snapshots(folder: Optional[Path]) -> list[dict]:
                     conn.close()
             except sqlite3.Error:
                 counts = None
-            sidecar = path.with_name(path.name + '.ios.json')
-            if counts is not None and sidecar.is_file():
+            sidecar = _find_sidecar(path)
+            if counts is not None and sidecar is not None:
                 notes = _sidecar_notes_count(sidecar)
                 if notes is not None:
                     counts['book_annotations'] = notes
@@ -690,8 +764,8 @@ def _restore_ios_compatibility(db, snapshot_path: Path) -> None:
     except sqlite3.Error:
         pass
 
-    sidecar = snapshot_path.with_name(snapshot_path.name + '.ios.json')
-    if not sidecar.is_file():
+    sidecar = _find_sidecar(snapshot_path)
+    if sidecar is None:
         return
     try:
         data = json.loads(sidecar.read_text(encoding='utf-8'))
@@ -927,8 +1001,8 @@ def _write_sidecar(snapshot_path: Path, payload: dict) -> None:
 
 def _apply_sidecar_covers(db, snapshot_path: Path) -> int:
     """用 sidecar 里的自定义封面覆盖本地封面文件与记录路径。"""
-    sidecar = snapshot_path.with_name(snapshot_path.name + '.ios.json')
-    if not sidecar.is_file():
+    sidecar = _find_sidecar(snapshot_path)
+    if sidecar is None:
         return 0
     try:
         data = json.loads(sidecar.read_text(encoding='utf-8'))
@@ -1090,8 +1164,8 @@ SIDECAR_ITEM_FIELDS = (
 
 def _apply_sidecar_doulist_items(db, snapshot_path: Path) -> int:
     """把 iOS 侧车里的豆列条目展示字段写回本机（桌面 schema 不全都有这些列）。"""
-    sidecar = snapshot_path.with_name(snapshot_path.name + '.ios.json')
-    if not sidecar.is_file():
+    sidecar = _find_sidecar(snapshot_path)
+    if sidecar is None:
         return 0
     try:
         data = json.loads(sidecar.read_text(encoding='utf-8'))
@@ -1164,8 +1238,8 @@ def _apply_sidecar_plan_items(db, snapshot_path: Path) -> int:
 
     `statsText` 是 iOS 的展示文本，不写进 `plan_items.note`（note 只存用户备注）。
     """
-    sidecar = snapshot_path.with_name(snapshot_path.name + '.ios.json')
-    if not sidecar.is_file():
+    sidecar = _find_sidecar(snapshot_path)
+    if sidecar is None:
         return 0
     try:
         data = json.loads(sidecar.read_text(encoding='utf-8'))
@@ -1243,7 +1317,7 @@ def _preserve_ios_markers(db, snapshot_path: Path, local_backup: Path) -> None:
         try:
             if _snapshot_marks_authoritative(conn):
                 return
-            ios_like = snapshot_path.with_name(snapshot_path.name + '.ios.json').is_file()
+            ios_like = _find_sidecar(snapshot_path) is not None
             if not ios_like:
                 row = conn.execute(
                     "SELECT 1 FROM settings WHERE key='ios_explore_sites'").fetchone()
@@ -1320,8 +1394,8 @@ def create_snapshot(db, force: bool = False, kind: str = KIND_MANUAL) -> dict:
                         counts['book_annotations'] = notes
                         _write_manifest(folder, latest)
                         snapshot_name = str(latest.get('snapshot') or '')
-                        sidecar = folder / f'{snapshot_name}.ios.json'
-                        if snapshot_name and sidecar.is_file():
+                        sidecar = _find_sidecar(folder / snapshot_name) if snapshot_name else None
+                        if snapshot_name and sidecar is not None:
                             data = json.loads(sidecar.read_text(encoding='utf-8'))
                             if isinstance(data, dict):
                                 data['bookAnnotations'] = notes
@@ -1451,7 +1525,7 @@ def check_sync(db) -> dict:
 
 
 def _open_snapshot(path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+    return sqlite3.connect(f'{path.resolve().as_uri()}?mode=ro', uri=True)
 
 
 def validate_snapshot(path: Path) -> dict:

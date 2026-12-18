@@ -1518,6 +1518,22 @@ class Database:
                  'pages_manual': bool(row['pages_manual']),
                  'updated_at': row['updated_at'] or ''} for row in rows]
 
+    def get_book_pages_for_record(self, record_id: int) -> int:
+        """按关联的豆瓣记录 ID 查该书已知页数（未关联或无页数返回 0）。"""
+        rid = int(record_id or 0)
+        if rid <= 0:
+            return 0
+        with self._connect() as conn:
+            row = conn.execute('''
+                SELECT bm.pages
+                FROM records r
+                JOIN book_meta bm ON bm.subject_id = r.subject_id
+                WHERE r.id = ? AND r.media_type = 'book' AND r.deleted_at = ''
+                  AND bm.pages > 0
+                LIMIT 1
+            ''', (rid,)).fetchone()
+        return int(row[0] or 0) if row else 0
+
     def set_book_pages(self, subject_id: str, pages: Optional[int],
                        manual: bool = False, updated_at: str = '') -> None:
         pages = max(0, int(pages or 0))

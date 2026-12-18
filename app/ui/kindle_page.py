@@ -18,7 +18,7 @@ from qfluentwidgets import (
     DropDownToolButton, FluentIcon, InfoBar, InfoBarPosition, LineEdit,
     MessageBox, MessageBoxBase, ProgressBar, PushButton, RoundMenu,
     SmoothScrollArea, StrongBodyLabel, SubtitleLabel, TitleLabel,
-    TransparentToolButton, isDarkTheme,
+    TogglePushButton, TransparentToolButton, isDarkTheme, setCustomStyleSheet,
 )
 
 from app.apple_books import default_database_paths, import_annotations
@@ -177,9 +177,16 @@ class _AlignedHeaderView(QHeaderView):
 
     def __init__(self, parent=None):
         super().__init__(Qt.Horizontal, parent)
+        self._select_mode = False
         self.setHighlightSections(False)
         self.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.setFixedHeight(38)
+
+    def set_select_mode(self, enabled: bool) -> None:
+        state = bool(enabled)
+        if state != self._select_mode:
+            self._select_mode = state
+            self.viewport().update()
 
     def _header_font(self) -> QFont:
         font = QFont(self.font())
@@ -215,7 +222,11 @@ class _AlignedHeaderView(QHeaderView):
                 align = Qt.AlignmentFlag(int(align))
             painter.setFont(self._header_font())
             painter.setPen(fg)
-            painter.drawText(rect.adjusted(self.PAD_X, 0, -self.PAD_X, 0), align, text)
+            left_pad = (
+                self.PAD_X + HighlightDelegate.CHECK_OFFSET
+                if (self._select_mode and logicalIndex == 0) else self.PAD_X
+            )
+            painter.drawText(rect.adjusted(left_pad, 0, -self.PAD_X, 0), align, text)
         painter.restore()
 
 
@@ -678,11 +689,32 @@ class KindlePage(QWidget):
 
         search_row.addWidget(self._make_vdivider(self, 18))
 
-        self.select_mode_button = PushButton(FluentIcon.CHECKBOX, '多选', self)
-        self.select_mode_button.setCheckable(True)
+        self.select_mode_button = TogglePushButton(FluentIcon.CHECKBOX, '多选', self)
+        self.select_mode_button.setObjectName('kindleSelectModeBtn')
         self.select_mode_button.setFixedHeight(36)
         self.select_mode_button.setToolTip('进入/退出多选模式，点击行即可勾选')
         self.select_mode_button.toggled.connect(self._set_select_mode)
+        setCustomStyleSheet(
+            self.select_mode_button,
+            'ToggleButton#kindleSelectModeBtn{border-radius:7px;}'
+            'ToggleButton#kindleSelectModeBtn:checked{'
+            ' background-color:#c98a22; color:#ffffff;'
+            ' border:1px solid #b57a19; border-bottom:1px solid #a66d14;'
+            '}'
+            'ToggleButton#kindleSelectModeBtn:checked:hover{'
+            ' background-color:#b87b1a; border:1px solid #a66d14;'
+            '}'
+            'ToggleButton#kindleSelectModeBtn:checked:pressed{background-color:#a66d14;}',
+            'ToggleButton#kindleSelectModeBtn{border-radius:7px;}'
+            'ToggleButton#kindleSelectModeBtn:checked{'
+            ' background-color:#e5b45f; color:#1c1917;'
+            ' border:1px solid #e5b45f;'
+            '}'
+            'ToggleButton#kindleSelectModeBtn:checked:hover{'
+            ' background-color:#ecc172; border:1px solid #ecc172;'
+            '}'
+            'ToggleButton#kindleSelectModeBtn:checked:pressed{background-color:#d4a34c;}',
+        )
         search_row.addWidget(self.select_mode_button)
 
         self.refresh_books_button = self._make_icon_button(
@@ -736,6 +768,7 @@ class KindlePage(QWidget):
         normal_layout.addStretch(1)
         self.move_book_group_button = PushButton(FluentIcon.FOLDER_ADD, '移至分组', self.normal_bar)
         self.move_book_group_button.setFixedHeight(28)
+        self.move_book_group_button.setIconSize(QSize(13, 13))
         self.move_book_group_button.setToolTip('将当前选中书籍移动到指定分组')
         self.move_book_group_button.clicked.connect(self._batch_move_to_group)
         normal_layout.addWidget(self.move_book_group_button)
@@ -744,30 +777,36 @@ class KindlePage(QWidget):
         self.batch_bar = QFrame(self.list_toolbar_stack)
         self.batch_bar.setObjectName('kindleBatchBar')
         batch_layout = QHBoxLayout(self.batch_bar)
-        batch_layout.setContentsMargins(14, 0, 10, 0)
-        batch_layout.setSpacing(6)
-        self.batch_count_label = StrongBodyLabel('已选 0 本', self.batch_bar)
+        batch_layout.setContentsMargins(12, 0, 10, 0)
+        batch_layout.setSpacing(5)
+        self.batch_count_label = QLabel('已选 0 本', self.batch_bar)
+        self.batch_count_label.setAlignment(Qt.AlignCenter)
+        self.batch_count_label.setFixedHeight(24)
         batch_layout.addWidget(self.batch_count_label)
         self.select_all_button = PushButton('全选', self.batch_bar)
-        self.select_all_button.setFixedHeight(28)
+        self.select_all_button.setFixedHeight(26)
         self.select_all_button.clicked.connect(self._select_all_checked)
         self.select_none_button = PushButton('反选', self.batch_bar)
-        self.select_none_button.setFixedHeight(28)
+        self.select_none_button.setFixedHeight(26)
         self.select_none_button.clicked.connect(self._invert_checked)
         batch_layout.addWidget(self.select_all_button)
         batch_layout.addWidget(self.select_none_button)
         batch_layout.addStretch(1)
         self.bar_move_button = PushButton(FluentIcon.FOLDER_ADD, '分组', self.batch_bar)
         self.bar_move_button.setFixedHeight(28)
+        self.bar_move_button.setIconSize(QSize(13, 13))
         self.bar_move_button.clicked.connect(self._batch_move_to_group)
         self.bar_send_button = PushButton(FluentIcon.SEND, '发送', self.batch_bar)
         self.bar_send_button.setFixedHeight(28)
+        self.bar_send_button.setIconSize(QSize(13, 13))
         self.bar_send_button.clicked.connect(self._batch_send)
         self.bar_delete_button = PushButton(FluentIcon.DELETE, '删除', self.batch_bar)
         self.bar_delete_button.setFixedHeight(28)
+        self.bar_delete_button.setIconSize(QSize(13, 13))
         self.bar_delete_button.clicked.connect(self._batch_delete)
         self.bar_more_button = DropDownToolButton(FluentIcon.MORE, self.batch_bar)
-        self.bar_more_button.setFixedSize(60, 28)
+        self.bar_more_button.setFixedSize(44, 28)
+        self.bar_more_button.setIconSize(QSize(13, 13))
         self.bar_more_button.setToolTip('更多批量操作（优化排版、邮件发送、编辑信息、关联记录）')
         self.batch_menu = RoundMenu(parent=self.bar_more_button)
         self.batch_optimize_action = Action(FluentIcon.SYNC, '批量优化排版', self)
@@ -787,6 +826,7 @@ class KindlePage(QWidget):
         self.bar_done_button = PushButton('完成', self.batch_bar)
         self.bar_done_button.setFixedHeight(28)
         self.bar_done_button.clicked.connect(lambda: self.select_mode_button.setChecked(False))
+        self._style_batch_controls()
         for btn in (
             self.bar_move_button, self.bar_send_button,
             self.bar_delete_button, self.bar_more_button, self.bar_done_button,
@@ -1221,7 +1261,17 @@ class KindlePage(QWidget):
         self._select_mode = bool(enabled)
         if not self._select_mode:
             self._checked_keys.clear()
+        self.title_delegate.select_mode = self._select_mode
+        header = self.table.horizontalHeader()
+        if isinstance(header, _AlignedHeaderView):
+            header.set_select_mode(self._select_mode)
+        self.table.setCursor(Qt.PointingHandCursor if self._select_mode else Qt.ArrowCursor)
+        self.table.setSelectionMode(
+            QAbstractItemView.NoSelection if self._select_mode else QAbstractItemView.SingleSelection
+        )
         self.list_toolbar_stack.setCurrentIndex(1 if self._select_mode else 0)
+        if self._select_mode:
+            self.table.clearSelection()
         self._refresh_books()
 
     def _on_table_cell_clicked(self, row: int, _col: int) -> None:
@@ -1238,8 +1288,14 @@ class KindlePage(QWidget):
         item = self.table.item(row, 0)
         if item is not None:
             self.table.blockSignals(True)
-            item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+            item.setData(Qt.CheckStateRole, Qt.Checked if checked else Qt.Unchecked)
             self.table.blockSignals(False)
+            self.table.viewport().update()
+        self.selected_group = row
+        formats = {str(entry['format'] or '').lower() for entry in group}
+        if self.selected_format not in formats:
+            self.selected_format = str(self._primary_row(group)['format'] or '')
+        self._show_group(group)
         self._update_selection_actions()
 
     def _select_all_checked(self) -> None:
@@ -1258,10 +1314,12 @@ class KindlePage(QWidget):
         for index, group in enumerate(self.groups):
             item = self.table.item(index, 0)
             if item is not None:
-                item.setCheckState(
-                    Qt.Checked if self._group_key(group) in self._checked_keys else Qt.Unchecked
+                item.setData(
+                    Qt.CheckStateRole,
+                    Qt.Checked if self._group_key(group) in self._checked_keys else Qt.Unchecked,
                 )
         self.table.blockSignals(False)
+        self.table.viewport().update()
 
     def _refresh_group_combo(self) -> None:
         self.book_groups = self.db.list_local_book_groups()
@@ -1522,9 +1580,9 @@ class KindlePage(QWidget):
             title_item = QTableWidgetItem(title_text)
             title_item.setToolTip(f'{title_text} — {authors_text}' if authors_text else title_text)
             if self._select_mode:
-                title_item.setFlags(title_item.flags() | Qt.ItemIsUserCheckable)
-                title_item.setCheckState(
-                    Qt.Checked if self._group_key(group) in self._checked_keys else Qt.Unchecked
+                title_item.setData(
+                    Qt.CheckStateRole,
+                    Qt.Checked if self._group_key(group) in self._checked_keys else Qt.Unchecked,
                 )
             self.table.setItem(index, 0, title_item)
             formats = sorted(
@@ -1564,7 +1622,8 @@ class KindlePage(QWidget):
         if self.groups:
             if selected_row < 0:
                 selected_row = 0
-            self.table.selectRow(selected_row)
+            if not self._select_mode:
+                self.table.selectRow(selected_row)
             group = self.groups[selected_row]
             self.selected_group = selected_row
             formats = {str(row['format'] or '').lower() for row in group}
@@ -1905,10 +1964,37 @@ class KindlePage(QWidget):
                 position=InfoBarPosition.TOP_RIGHT, duration=4000,
             )
 
+    def _last_import_dir(self) -> str:
+        """返回上次导入/扫描电子书的目录；若目录已不存在则逐级回退到最近存在的父目录。"""
+        for key in ('kindle_last_import_dir', 'book_library_dir'):
+            raw = (self.db.get_setting(key, '') or '').strip()
+            if not raw:
+                continue
+            candidate = Path(raw).expanduser()
+            while True:
+                if candidate.is_dir():
+                    return str(candidate)
+                parent = candidate.parent
+                if parent == candidate:
+                    break
+                candidate = parent
+        return str(Path.home())
+
+    def _remember_import_dir(self, path: str | Path, *, use_parent: bool = False) -> None:
+        target = Path(path).expanduser()
+        if use_parent or target.is_file():
+            parent = target.parent
+            target = parent if parent != target else target
+        if target.is_dir():
+            self.db.set_setting('kindle_last_import_dir', str(target))
+
     def _import_books(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(self, '导入电子书', str(Path.home()), FILE_FILTER)
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, '导入电子书', self._last_import_dir(), FILE_FILTER,
+        )
         if not paths:
             return
+        self._remember_import_dir(paths[0], use_parent=True)
         worker = ImportWorker(self.library, paths, self)
         worker.progress.connect(self._on_import_progress)
         worker.finished_ok.connect(self._on_import_done)
@@ -1916,9 +2002,13 @@ class KindlePage(QWidget):
         self._start_worker(worker)
 
     def _import_folder(self) -> None:
-        root = QFileDialog.getExistingDirectory(self, '选择要导入的电子书文件夹', str(Path.home()))
+        root = QFileDialog.getExistingDirectory(
+            self, '选择要导入的电子书文件夹', self._last_import_dir(),
+        )
         if not root:
             return
+        # 记住其父目录，连续按文件夹导入多个同级分组时一步直达
+        self._remember_import_dir(root, use_parent=True)
         worker = ImportWorker(self.library, [root], self)
         worker.progress.connect(self._on_import_progress)
         worker.finished_ok.connect(self._on_import_done)
@@ -1926,9 +2016,12 @@ class KindlePage(QWidget):
         self._start_worker(worker)
 
     def _scan_directory(self) -> None:
-        root = QFileDialog.getExistingDirectory(self, '选择电子书目录', str(Path.home()))
+        root = QFileDialog.getExistingDirectory(
+            self, '选择电子书目录', self._last_import_dir(),
+        )
         if not root:
             return
+        self._remember_import_dir(root)
         worker = ScanWorker(self.library, root, self)
         worker.progress.connect(self._on_import_progress)
         worker.finished_ok.connect(self._on_scan_done)
@@ -2194,9 +2287,11 @@ class KindlePage(QWidget):
             box.cancelButton.setText('取消')
             if not box.exec():
                 return
+        page_count = self.db.get_book_pages_for_record(int(book['record_id'] or 0))
         worker = TransferWorker(
             self.device, str(source), target_name, self,
             cover_path=str(book['cover_path'] or ''),
+            page_count=page_count,
         )
         worker.progress.connect(self._on_transfer_progress)
         worker.finished_ok.connect(lambda path: self._on_transfer_done(book, path))
@@ -2898,6 +2993,156 @@ class KindlePage(QWidget):
                 position=InfoBarPosition.TOP_RIGHT, duration=4000,
             )
 
+    def _style_batch_controls(self) -> None:
+        """为多选条内紧凑 28px 按钮提供 Windows 友好的内边距、字号与层次感。"""
+        ghost_light = (
+            'PushButton{'
+            ' background-color:transparent; color:#6b4e16;'
+            ' border:1px solid transparent; border-radius:6px;'
+            ' padding:0 8px; font-size:12px;'
+            '}'
+            'PushButton:hover{'
+            ' background-color:rgba(166,111,20,0.12); color:#4a340b;'
+            ' border:1px solid rgba(166,111,20,0.18);'
+            '}'
+            'PushButton:pressed{background-color:rgba(166,111,20,0.20);}'
+            'PushButton:disabled{color:rgba(107,78,22,0.40); background-color:transparent; border:1px solid transparent;}'
+        )
+        ghost_dark = (
+            'PushButton{'
+            ' background-color:transparent; color:#e6c98e;'
+            ' border:1px solid transparent; border-radius:6px;'
+            ' padding:0 8px; font-size:12px;'
+            '}'
+            'PushButton:hover{'
+            ' background-color:rgba(229,180,95,0.16); color:#f8e2b2;'
+            ' border:1px solid rgba(229,180,95,0.24);'
+            '}'
+            'PushButton:pressed{background-color:rgba(229,180,95,0.26);}'
+            'PushButton:disabled{color:rgba(230,201,142,0.35); background-color:transparent; border:1px solid transparent;}'
+        )
+        for btn in (self.select_all_button, self.select_none_button):
+            setCustomStyleSheet(btn, ghost_light, ghost_dark)
+
+        action_light = (
+            'PushButton{'
+            ' background-color:rgba(255,255,255,0.82); color:#2c2722;'
+            ' border:1px solid rgba(28,25,23,0.13); border-radius:6px;'
+            ' padding:0 9px; font-size:12px;'
+            '}'
+            'PushButton:hover{'
+            ' background-color:#ffffff; border:1px solid rgba(166,111,20,0.40);'
+            '}'
+            'PushButton:pressed{background-color:#f5ebd6;}'
+            'PushButton:disabled{'
+            ' background-color:rgba(255,255,255,0.42); color:#a39b90;'
+            ' border:1px solid rgba(28,25,23,0.07);'
+            '}'
+        )
+        action_dark = (
+            'PushButton{'
+            ' background-color:rgba(255,255,255,0.07); color:#e8eaed;'
+            ' border:1px solid rgba(255,255,255,0.11); border-radius:6px;'
+            ' padding:0 9px; font-size:12px;'
+            '}'
+            'PushButton:hover{'
+            ' background-color:rgba(255,255,255,0.12); border:1px solid rgba(229,180,95,0.38);'
+            '}'
+            'PushButton:pressed{background-color:rgba(255,255,255,0.17);}'
+            'PushButton:disabled{'
+            ' background-color:rgba(255,255,255,0.03); color:rgba(232,234,237,0.35);'
+            ' border:1px solid rgba(255,255,255,0.06);'
+            '}'
+        )
+        for btn in (self.bar_move_button, self.bar_send_button, self.move_book_group_button):
+            setCustomStyleSheet(btn, action_light, action_dark)
+
+        danger_light = (
+            'PushButton{'
+            ' background-color:rgba(255,255,255,0.82); color:#c53030;'
+            ' border:1px solid rgba(220,38,38,0.20); border-radius:6px;'
+            ' padding:0 9px; font-size:12px;'
+            '}'
+            'PushButton:hover{'
+            ' background-color:rgba(220,38,38,0.10); color:#b91c1c;'
+            ' border:1px solid rgba(220,38,38,0.36);'
+            '}'
+            'PushButton:pressed{background-color:rgba(220,38,38,0.18);}'
+            'PushButton:disabled{'
+            ' background-color:rgba(255,255,255,0.42); color:#a39b90;'
+            ' border:1px solid rgba(28,25,23,0.07);'
+            '}'
+        )
+        danger_dark = (
+            'PushButton{'
+            ' background-color:rgba(255,255,255,0.07); color:#f87171;'
+            ' border:1px solid rgba(248,113,113,0.22); border-radius:6px;'
+            ' padding:0 9px; font-size:12px;'
+            '}'
+            'PushButton:hover{'
+            ' background-color:rgba(220,38,38,0.20); color:#fca5a5;'
+            ' border:1px solid rgba(248,113,113,0.42);'
+            '}'
+            'PushButton:pressed{background-color:rgba(220,38,38,0.30);}'
+            'PushButton:disabled{'
+            ' background-color:rgba(255,255,255,0.03); color:rgba(232,234,237,0.35);'
+            ' border:1px solid rgba(255,255,255,0.06);'
+            '}'
+        )
+        setCustomStyleSheet(self.bar_delete_button, danger_light, danger_dark)
+
+        more_light = (
+            'DropDownToolButton{'
+            ' background-color:rgba(255,255,255,0.82);'
+            ' border:1px solid rgba(28,25,23,0.13); border-radius:6px;'
+            ' padding:0 6px;'
+            '}'
+            'DropDownToolButton:hover{'
+            ' background-color:#ffffff; border:1px solid rgba(166,111,20,0.40);'
+            '}'
+            'DropDownToolButton:disabled{'
+            ' background-color:rgba(255,255,255,0.42);'
+            ' border:1px solid rgba(28,25,23,0.07);'
+            '}'
+        )
+        more_dark = (
+            'DropDownToolButton{'
+            ' background-color:rgba(255,255,255,0.07);'
+            ' border:1px solid rgba(255,255,255,0.11); border-radius:6px;'
+            ' padding:0 6px;'
+            '}'
+            'DropDownToolButton:hover{'
+            ' background-color:rgba(255,255,255,0.12); border:1px solid rgba(229,180,95,0.38);'
+            '}'
+            'DropDownToolButton:disabled{'
+            ' background-color:rgba(255,255,255,0.03);'
+            ' border:1px solid rgba(255,255,255,0.06);'
+            '}'
+        )
+        setCustomStyleSheet(self.bar_more_button, more_light, more_dark)
+
+        done_light = (
+            'PushButton{'
+            ' background-color:#c98a22; color:#ffffff;'
+            ' border:1px solid #b57a19; border-radius:6px;'
+            ' padding:0 12px; font-size:12px; font-weight:600;'
+            '}'
+            'PushButton:hover{background-color:#b87b1a; border:1px solid #a66d14;}'
+            'PushButton:pressed{background-color:#a66d14;}'
+            'PushButton:disabled{background-color:#dfd6c5; color:#9c9488; border:1px solid #d5ccbc;}'
+        )
+        done_dark = (
+            'PushButton{'
+            ' background-color:#e5b45f; color:#1c1917;'
+            ' border:1px solid #e5b45f; border-radius:6px;'
+            ' padding:0 12px; font-size:12px; font-weight:600;'
+            '}'
+            'PushButton:hover{background-color:#ecc172; border:1px solid #ecc172;}'
+            'PushButton:pressed{background-color:#d4a34c;}'
+            'PushButton:disabled{background-color:rgba(229,180,95,0.30); color:rgba(28,25,23,0.45); border:1px solid transparent;}'
+        )
+        setCustomStyleSheet(self.bar_done_button, done_light, done_dark)
+
     def _apply_detail_status_color(self) -> None:
         if self._detail_status_ready:
             self.detail_status.setTextColor('#187c64', '#4fd1b0')
@@ -2997,14 +3242,20 @@ class KindlePage(QWidget):
             f'#kindleNormalBar{{background:transparent;'
             f'border-bottom:1px solid {norm_border};}}'
         )
-        bar_bg = 'rgba(229,180,95,0.14)' if dark else 'rgba(201,138,34,0.10)'
-        bar_border = 'rgba(229,180,95,0.34)' if dark else 'rgba(166,111,20,0.28)'
-        bar_fg = '#f5d28e' if dark else '#8a5a0d'
+        bar_bg = 'rgba(229,180,95,0.12)' if dark else 'rgba(201,138,34,0.09)'
+        bar_border = 'rgba(229,180,95,0.28)' if dark else 'rgba(166,111,20,0.24)'
+        pill_bg = 'rgba(229,180,95,0.20)' if dark else 'rgba(201,138,34,0.16)'
+        pill_fg = '#f5d28e' if dark else '#8a5a0d'
+        pill_border = 'rgba(229,180,95,0.34)' if dark else 'rgba(166,111,20,0.28)'
         self.batch_bar.setStyleSheet(
             f'#kindleBatchBar{{background:{bar_bg};'
+            'border-top-left-radius:11px; border-top-right-radius:11px;'
             f'border-bottom:1px solid {bar_border};}}'
         )
-        self.batch_count_label.setStyleSheet(f'color:{bar_fg}; font-size:13px;')
+        self.batch_count_label.setStyleSheet(
+            f'background:{pill_bg}; color:{pill_fg}; border:1px solid {pill_border};'
+            'border-radius:12px; padding:0 10px; font-size:12px; font-weight:600;'
+        )
         if self.cover_label.pixmap().isNull():
             self.cover_label.setStyleSheet(cover_placeholder_style())
         # 刷新表格次要列与状态列的主题前景色

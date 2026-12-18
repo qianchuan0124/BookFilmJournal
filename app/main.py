@@ -37,7 +37,7 @@ from app.profile import migrate_legacy_profile
 from app.single_instance import acquire as acquire_single_instance
 from app.ui.connectivity import service as connectivity_service
 from app.ui.main_window import MainWindow
-from app.ui.styles import install_flat_buttons
+from app.ui.styles import install_flat_buttons, install_global_scrollbar_style
 
 
 CN_MONTHS = [f'{month} 月' for month in range(1, 13)]
@@ -94,6 +94,7 @@ def main() -> None:
     migrate_legacy_profile(db)
     setTheme(Theme.LIGHT if db.get_setting('theme') == 'light' else Theme.DARK)
     install_flat_buttons()
+    install_global_scrollbar_style(app)
     setThemeColor('#e5b45f')
     window = MainWindow(db)
     window.show()

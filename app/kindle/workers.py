@@ -301,10 +301,12 @@ class BatchSendWorker(_CancelableWorker):
                         _cleanup_old_optimized(self.library, optimized, output, book_id)
                         source = output
                     target_name = transfer_target_name(title, source.suffix, book_id)
+                    page_count = self.db.get_book_pages_for_record(int(book['record_id'] or 0))
                     target = copy_to_device(
                         self.device, source, target_name,
                         cancel=self._cancel,
                         cover_path=str(book['cover_path'] or ''),
+                        page_count=page_count,
                     )
                     try:
                         self.db.record_transfer(

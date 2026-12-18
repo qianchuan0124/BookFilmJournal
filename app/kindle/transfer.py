@@ -13,6 +13,7 @@ except ImportError:  # 无 GUI 的轻量测试环境不依赖 PySide6
     QThread = None  # type: ignore[assignment]
     Signal = None  # type: ignore[assignment]
 
+from app.kindle.apnx import write_kindle_apnx
 from app.kindle.device import KindleDeviceInfo
 from app.kindle.names import safe_file_name
 from app.kindle.thumbnail import write_kindle_thumbnail
@@ -28,7 +29,8 @@ class TransferError(Exception):
 def copy_to_device(device: KindleDeviceInfo, source_path: str | Path, target_name: str,
                    progress: Optional[Progress] = None,
                    cancel: Optional[threading.Event] = None,
-                   cover_path: str = '') -> Path:
+                   cover_path: str = '',
+                   page_count: int = 0) -> Path:
     source = Path(source_path).expanduser().resolve()
     if not source.is_file():
         raise TransferError(f'源文件不存在：{source}')
@@ -85,6 +87,10 @@ def copy_to_device(device: KindleDeviceInfo, source_path: str | Path, target_nam
         write_kindle_thumbnail(device.root, target, cover_path)
     except Exception:
         pass
+    try:
+        write_kindle_apnx(target, page_count=page_count)
+    except Exception:
+        pass
     if progress:
         progress(total, total)
     return target
@@ -97,12 +103,13 @@ if QThread is not None:
         failed = Signal(str)
 
         def __init__(self, device: KindleDeviceInfo, source_path: str, target_name: str,
-                     parent=None, cover_path: str = ''):
+                     parent=None, cover_path: str = '', page_count: int = 0):
             super().__init__(parent)
             self.device = device
             self.source_path = source_path
             self.target_name = target_name
             self.cover_path = cover_path
+            self.page_count = int(page_count or 0)
             self._cancel = threading.Event()
 
         def cancel(self) -> None:
@@ -114,6 +121,7 @@ if QThread is not None:
                     self.device, self.source_path, self.target_name,
                     progress=lambda done, total: self.progress.emit(done, total),
                     cancel=self._cancel, cover_path=self.cover_path,
+                    page_count=self.page_count,
                 )
                 self.finished_ok.emit(str(target))
             except Exception as exc:

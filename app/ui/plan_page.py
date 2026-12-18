@@ -30,7 +30,10 @@ from app.ui.drag_sort import DragReorderController
 from app.ui.read_stamp import ReadStamp
 from app.ui.segmented import SegmentedSwitch
 from app.ui.scroll_area import SmoothScrollArea
-from app.ui.styles import connect_theme_weak, progress_style, search_edit_style, surface_style, primary_button
+from app.ui.styles import (
+    connect_theme_weak, primary_button, progress_style, scroll_area_style,
+    search_edit_style, surface_style,
+)
 from app.ui.record_card import _cover_bg_color, _cover_pixmap, _elide_to_lines, _highlight_html
 
 SOURCE_LABELS = {'wish': '想看/想读', 'doulist': '豆列', 'manual': '手动'}
@@ -480,11 +483,11 @@ class AddWishDialog(MessageBoxBase):
         scroll.setWidgetResizable(True)
         scroll.setFixedHeight(360)
         scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setStyleSheet('QScrollArea{background:transparent;border:none;}')
+        scroll.setStyleSheet(scroll_area_style())
         self.container = QWidget()
         self.container.setStyleSheet('background:transparent;')
         self.items_layout = QVBoxLayout(self.container)
-        self.items_layout.setContentsMargins(2, 8, 2, 0)
+        self.items_layout.setContentsMargins(2, 8, 8, 0)
         self.items_layout.setSpacing(10)
         scroll.setWidget(self.container)
         self.viewLayout.addWidget(scroll)
@@ -645,11 +648,11 @@ class AddDoulistDialog(MessageBoxBase):
         scroll.setWidgetResizable(True)
         scroll.setFixedHeight(360)
         scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setStyleSheet('QScrollArea{background:transparent;border:none;}')
+        scroll.setStyleSheet(scroll_area_style())
         self.container = QWidget()
         self.container.setStyleSheet('background:transparent;')
         self.items_layout = QVBoxLayout(self.container)
-        self.items_layout.setContentsMargins(2, 8, 2, 0)
+        self.items_layout.setContentsMargins(2, 8, 8, 0)
         self.items_layout.setSpacing(10)
         scroll.setWidget(self.container)
         self.viewLayout.addWidget(scroll)

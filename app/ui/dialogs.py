@@ -51,6 +51,7 @@ from app.ui.connectivity import service as connectivity_service
 from app.ui.record_card import _cover_bg_color, _cover_pixmap
 from app.ui.styles import (
     cover_placeholder_style, divider_style, input_style, primary_button,
+    scroll_area_style,
 )
 from app.words import find_calibre, format_word_count, run_word_count
 
@@ -728,11 +729,11 @@ class RecordDetailDialog(MessageBoxBase):
         self.comment_scroll = QScrollArea(right_widget)
         self.comment_scroll.setWidgetResizable(True)
         self.comment_scroll.setFrameShape(QFrame.NoFrame)
-        self.comment_scroll.setStyleSheet('QScrollArea{background:transparent;border:none;}')
+        self.comment_scroll.setStyleSheet(scroll_area_style())
         holder = QWidget()
         holder.setStyleSheet('background:transparent;')
         holder_layout = QVBoxLayout(holder)
-        holder_layout.setContentsMargins(0, 0, 0, 0)
+        holder_layout.setContentsMargins(0, 0, 8, 0)
         self.comment_label = _SelectableLabel(holder)
         self.comment_label.setWordWrap(True)
         self.comment_label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
@@ -1032,11 +1033,11 @@ class ItemDetailDialog(MessageBoxBase):
         self.intro_scroll = QScrollArea(right_widget)
         self.intro_scroll.setWidgetResizable(True)
         self.intro_scroll.setFrameShape(QFrame.NoFrame)
-        self.intro_scroll.setStyleSheet('QScrollArea{background:transparent;border:none;}')
+        self.intro_scroll.setStyleSheet(scroll_area_style())
         holder = QWidget()
         holder.setStyleSheet('background:transparent;')
         holder_layout = QVBoxLayout(holder)
-        holder_layout.setContentsMargins(0, 0, 0, 0)
+        holder_layout.setContentsMargins(0, 0, 8, 0)
         self.intro_label = _SelectableLabel(holder)
         self.intro_label.setWordWrap(True)
         self.intro_label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
@@ -2257,7 +2258,7 @@ class CoverChangeDialog(MessageBoxBase):
         self.cover_worker = None
         self.link_worker = None
         self.link_cover = ''
-        self.widget.setFixedWidth(600)
+        self.widget.setFixedWidth(660)
         self.yesButton.setText('保存')
         self.cancelButton.setText('取消')
         self.viewLayout.setSpacing(12)
@@ -2872,26 +2873,34 @@ class TwoLineSnapshotDelegate(IndicatorMenuItemDelegate):
         # 主文字颜色按亮暗主题取，避免亮色下选中项白字压浅色高亮
         text_color = self._text_color(option)
 
-        # 第一行：主信息
-        painter.setFont(getFont(14))
+        # 第一行：主信息（Windows 微软雅黑行高略大于 macOS，给足高度并自动省略避免硬截断）
+        main_font = getFont(13)
+        painter.setFont(main_font)
         painter.setPen(text_color)
         main_rect = QRectF(option.rect.x() + 16, option.rect.y() + 7,
-                           option.rect.width() - 32, 20)
-        painter.drawText(main_rect, Qt.AlignLeft | Qt.AlignVCenter,
-                         index.data(Qt.DisplayRole) or '')
+                           max(0, option.rect.width() - 32), 22)
+        main_text = index.data(Qt.DisplayRole) or ''
+        main_elided = QFontMetrics(main_font).elidedText(
+            main_text, Qt.ElideRight, int(main_rect.width()),
+        )
+        painter.drawText(main_rect, Qt.AlignLeft | Qt.AlignVCenter, main_elided)
 
         # 第二行：数据概况（小字），用主文字色的半透明版本，保证两种主题下都清晰
         summary = SnapshotPickerDialog._brief_counts(snapshot) if snapshot else ''
         age = SnapshotPickerDialog._age_text(snapshot) if snapshot else ''
         summary = ' · '.join(part for part in (summary, age) if part)
         if summary:
-            painter.setFont(getFont(11))
+            sub_font = getFont(11)
+            painter.setFont(sub_font)
             sub_color = QColor(text_color)
-            sub_color.setAlpha(min(160, text_color.alpha()))
+            sub_color.setAlpha(min(165, text_color.alpha()))
             painter.setPen(sub_color)
-            sub_rect = QRectF(option.rect.x() + 16, option.rect.y() + 28,
-                              option.rect.width() - 32, 16)
-            painter.drawText(sub_rect, Qt.AlignLeft | Qt.AlignVCenter, summary)
+            sub_rect = QRectF(option.rect.x() + 16, option.rect.y() + 32,
+                              max(0, option.rect.width() - 32), 18)
+            sub_elided = QFontMetrics(sub_font).elidedText(
+                summary, Qt.ElideRight, int(sub_rect.width()),
+            )
+            painter.drawText(sub_rect, Qt.AlignLeft | Qt.AlignVCenter, sub_elided)
 
         painter.restore()
 
@@ -2911,8 +2920,8 @@ class SnapshotComboBox(ComboBox):
 
     def _createComboMenu(self):
         menu = ComboBoxMenu(self)
-        # 两行显示需要更高的菜单项，并替换为两行委托
-        menu.setItemHeight(56)
+        # 两行显示需要更高的菜单项，并替换为两行委托（适配 Windows 字体行高）
+        menu.setItemHeight(58)
         menu.view.setItemDelegate(TwoLineSnapshotDelegate(menu.view))
         return menu
 
@@ -2920,17 +2929,30 @@ class SnapshotComboBox(ComboBox):
         if not self.items:
             return
         menu = self._createComboMenu()
+        main_fm = QFontMetrics(getFont(13))
+        sub_fm = QFontMetrics(getFont(11))
+        needed_w = self.width()
         for item in self.items:
             action = QAction(item.icon, item.text)
             action.setEnabled(item.isEnabled)
             action.setData(item.userData)
             menu.addAction(action)
+            line1_w = main_fm.horizontalAdvance(item.text or '') + 48
+            snap = item.userData if isinstance(item.userData, dict) else None
+            sub_parts = (
+                SnapshotPickerDialog._brief_counts(snap) if snap else '',
+                SnapshotPickerDialog._age_text(snap) if snap else '',
+            )
+            line2 = ' · '.join(p for p in sub_parts if p)
+            line2_w = (sub_fm.horizontalAdvance(line2) + 48) if line2 else 0
+            needed_w = max(needed_w, line1_w, line2_w)
 
         menu.view.itemClicked.connect(
             lambda i: self._onItemClicked(self.findText(i.text().lstrip())))
 
-        if menu.view.width() < self.width():
-            menu.view.setMinimumWidth(self.width())
+        target_w = min(max(self.width(), needed_w), 760)
+        if menu.view.width() < target_w:
+            menu.view.setMinimumWidth(target_w)
             menu.adjustSize()
 
         menu.setMaxVisibleItems(self.maxVisibleItems())
@@ -2963,7 +2985,7 @@ class SnapshotPickerDialog(MessageBoxBase):
         super().__init__(parent)
         self.snapshots = snapshots
         self.local = local or {}
-        self.widget.setFixedWidth(600)
+        self.widget.setFixedWidth(660)
         self.yesButton.setText('恢复此备份')
         self.cancelButton.setText('取消')
         self.viewLayout.setSpacing(12)
@@ -3138,6 +3160,8 @@ class SnapshotPickerDialog(MessageBoxBase):
         version = item.get('app_version') or ''
         if device and version:
             meta_parts.append(f'来自 {device} (v{version})')
+        elif device:
+            meta_parts.append(f'来自 {device}')
         elif version:
             meta_parts.append(f'v{version}')
         if item.get('snapshot') and item.get('snapshot') == (self.local or {}).get('last_snapshot'):

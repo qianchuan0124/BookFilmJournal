@@ -39,6 +39,65 @@ def surface_style(name: str, radius: int) -> str:
     )
 
 
+def scrollbar_style(dark=None) -> str:
+    """统一的细圆角透明轨道滚动条样式（兼容 Windows / macOS 深浅双主题）。"""
+    is_dark = isDarkTheme() if dark is None else bool(dark)
+    if is_dark:
+        handle = 'rgba(255,255,255,0.20)'
+        hover = 'rgba(255,255,255,0.34)'
+        pressed = 'rgba(255,255,255,0.46)'
+    else:
+        handle = 'rgba(28,25,23,0.20)'
+        hover = 'rgba(28,25,23,0.34)'
+        pressed = 'rgba(28,25,23,0.46)'
+    return (
+        'QScrollBar:vertical{'
+        '  background:transparent; width:8px; margin:2px 1px 2px 1px; border:none;'
+        '}'
+        f'QScrollBar::handle:vertical{{background:{handle}; border-radius:3px; min-height:28px;}}'
+        f'QScrollBar::handle:vertical:hover{{background:{hover};}}'
+        f'QScrollBar::handle:vertical:pressed{{background:{pressed};}}'
+        'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical{'
+        '  width:0px; height:0px; border:none; background:transparent;'
+        '}'
+        'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical{background:transparent;}'
+        'QScrollBar:horizontal{'
+        '  background:transparent; height:8px; margin:1px 2px 1px 2px; border:none;'
+        '}'
+        f'QScrollBar::handle:horizontal{{background:{handle}; border-radius:3px; min-width:28px;}}'
+        f'QScrollBar::handle:horizontal:hover{{background:{hover};}}'
+        f'QScrollBar::handle:horizontal:pressed{{background:{pressed};}}'
+        'QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal{'
+        '  width:0px; height:0px; border:none; background:transparent;'
+        '}'
+        'QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal{background:transparent;}'
+        'QAbstractScrollArea::corner{background:transparent; border:none;}'
+    )
+
+
+def scroll_area_style(dark=None) -> str:
+    """透明无边框 QScrollArea + 细圆角滚动条。"""
+    return (
+        'QScrollArea{background:transparent; border:none;}'
+        'QScrollArea > QWidget > QWidget{background:transparent;}'
+        + scrollbar_style(dark)
+    )
+
+
+def install_global_scrollbar_style(app) -> None:
+    """为应用内所有原生 QScrollBar 提供兜底细滚动条样式，避免 Windows 出现厚重灰白箭头滚动条。"""
+    from qfluentwidgets import qconfig
+
+    def _apply(*_) -> None:
+        app.setStyleSheet(scrollbar_style())
+
+    _apply()
+    if not getattr(app, '_shuying_scrollbar_installed', False):
+        app._shuying_scrollbar_slot = _apply
+        qconfig.themeChangedFinished.connect(_apply)
+        app._shuying_scrollbar_installed = True
+
+
 def progress_style() -> str:
     """进度条样式：亮色下用温润浅米灰轨道，避免冷深灰过于抢眼"""
     track = '#4a5563' if isDarkTheme() else '#e7e2d8'
@@ -238,8 +297,6 @@ def apply_dialog_theme(dialog, table=None) -> None:
         hover_bg = '#343434'
         sel_bg = '#3c3528'
         sel_fg = '#f8fafc'
-        scroll_handle = 'rgba(255,255,255,0.18)'
-        scroll_hover = 'rgba(255,255,255,0.32)'
     else:
         dlg_bg = '#f3f6fa'
         card_bg = '#ffffff'
@@ -251,8 +308,6 @@ def apply_dialog_theme(dialog, table=None) -> None:
         hover_bg = '#f5f7fa'
         sel_bg = '#f6eedc'
         sel_fg = '#111827'
-        scroll_handle = 'rgba(15,23,42,0.18)'
-        scroll_hover = 'rgba(15,23,42,0.32)'
 
     dialog.setStyleSheet(f'QDialog{{background:{dlg_bg}; color:{text_color};}}')
     if table is not None:
@@ -275,9 +330,5 @@ def apply_dialog_theme(dialog, table=None) -> None:
             f'  border-bottom:1px solid {border}; padding:6px 8px;'
             '  font-size:12px; font-weight:600;'
             '}'
-            'QScrollBar:vertical{background:transparent; width:8px; margin:4px 2px 4px 0;}'
-            f'QScrollBar::handle:vertical{{background:{scroll_handle}; border-radius:4px; min-height:28px;}}'
-            f'QScrollBar::handle:vertical:hover{{background:{scroll_hover};}}'
-            'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical{height:0px;}'
-            'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical{background:transparent;}'
+            + scrollbar_style(dark)
         )
