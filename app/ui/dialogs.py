@@ -1519,29 +1519,7 @@ class Top250Dialog(MessageBoxBase):
         self._sync_status_combo_labels()
         self._populate()
 
-    @classmethod
-    def _title_keys(cls, title: str) -> list[str]:
-        """同书不同版本/合集的标题归一化键：全名、去掉版次括注、去掉「全集」等后缀、冒号前主标题。"""
-        text = display_title(title or '')
-        keys: list[str] = []
-
-        def add(value: str) -> None:
-            key = re.sub(r'\s+', '', value or '').lower()
-            if key and key not in keys:
-                keys.append(key)
-
-        add(text)
-        no_brackets = re.sub(
-            r'[（(【\[]\s*(?:全[一二三四五六七八九十\d]+[册部卷]|上下册|上中下册?'
-            r'|全集|套装|合集|精装|平装|典藏|插图|修订|纪念|完整|增订)[^）)】\]]*[）)】\]]',
-            '', text)
-        add(no_brackets)
-        no_suffix = re.sub(
-            r'\s*(?:全集|套装|合集|全[一二三四五六七八九十\d]+[册部卷]|上下册|上中下册?)\s*$',
-            '', no_brackets)
-        add(no_suffix)
-        add(re.split(r'[:：]', no_suffix, maxsplit=1)[0])
-        return keys
+    _title_keys = staticmethod(top250.title_keys)
 
     def _lookup_subject_title(self, db: Database, media_type: str, subject_id: str) -> str:
         if db is None or not subject_id:

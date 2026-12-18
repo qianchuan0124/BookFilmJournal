@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Dict
 
 from app.config import CACHE_DIR
+from app.ui.formatting import display_title
 
 CACHE_PATH = CACHE_DIR / 'top250.json'
 MAX_AGE_SECONDS = 7 * 24 * 3600
@@ -96,6 +98,30 @@ def rank_of(media_type: str, subject_id) -> int:
 
 def is_top250(media_type: str, subject_id) -> bool:
     return rank_of(media_type, subject_id) > 0
+
+
+def title_keys(title: str) -> list[str]:
+    """同书不同版本/合集的标题归一化键：全名、去掉版次括注、去掉「全集」等后缀、冒号前主标题。"""
+    text = display_title(title or '')
+    keys: list[str] = []
+
+    def add(value: str) -> None:
+        key = re.sub(r'\s+', '', value or '').lower()
+        if key and key not in keys:
+            keys.append(key)
+
+    add(text)
+    no_brackets = re.sub(
+        r'[（(【\[]\s*(?:全[一二三四五六七八九十\d]+[册部卷]|上下册|上中下册?'
+        r'|全集|套装|合集|精装|平装|典藏|插图|修订|纪念|完整|增订)[^）)】\]]*[）)】\]]',
+        '', text)
+    add(no_brackets)
+    no_suffix = re.sub(
+        r'\s*(?:全集|套装|合集|全[一二三四五六七八九十\d]+[册部卷]|上下册|上中下册?)\s*$',
+        '', no_brackets)
+    add(no_suffix)
+    add(re.split(r'[:：]', no_suffix, maxsplit=1)[0])
+    return keys
 
 
 def _stale() -> bool:

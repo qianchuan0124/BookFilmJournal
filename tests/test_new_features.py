@@ -385,7 +385,7 @@ class NoteSyncRestoreTests(unittest.TestCase):
 
 class Top250TitleMatchTests(unittest.TestCase):
     def test_title_keys_cover_edition_variants(self):
-        from app.ui.dialogs import Top250Dialog
+        from app.top250 import title_keys
         same = [
             ('三体全集', '三体：“地球往事”三部曲之一'),
             ('平凡的世界（全三部）', '平凡的世界（全三册）'),
@@ -393,12 +393,12 @@ class Top250TitleMatchTests(unittest.TestCase):
         ]
         for left, right in same:
             self.assertTrue(
-                set(Top250Dialog._title_keys(left)) & set(Top250Dialog._title_keys(right)),
+                set(title_keys(left)) & set(title_keys(right)),
                 f'{left} should match {right}')
         differ = [('三体', '三体Ⅱ：黑暗森林'), ('沙丘（第一部）', '沙丘（第二部）')]
         for left, right in differ:
             self.assertFalse(
-                set(Top250Dialog._title_keys(left)) & set(Top250Dialog._title_keys(right)),
+                set(title_keys(left)) & set(title_keys(right)),
                 f'{left} should not match {right}')
 
 
