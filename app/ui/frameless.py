@@ -12,7 +12,6 @@ class DragHeader(QFrame):
 
     def __init__(self, dialog: QDialog, parent=None):
         super().__init__(parent)
-        self.dialog = dialog
         self._drag_offset = None
         self.setObjectName('dialogHeader')
         self.setCursor(Qt.OpenHandCursor)
@@ -50,13 +49,19 @@ class _ResizeFilter(QObject):
 
     def __init__(self, dialog: QDialog):
         super().__init__(dialog)
-        self.dialog = dialog
         self._edges = None
         self._start_geometry = None
         self._start_pos = None
 
+    @property
+    def dialog(self) -> QDialog | None:
+        return self.parent()
+
     def _hit_edges(self, pos):
-        rect = self.dialog.rect()
+        dialog = self.dialog
+        if dialog is None:
+            return (False, False, False, False)
+        rect = dialog.rect()
         margin = self.MARGIN
         return (
             pos.x() <= margin,
@@ -78,7 +83,8 @@ class _ResizeFilter(QObject):
         return None
 
     def eventFilter(self, obj, event) -> bool:
-        if obj is not self.dialog:
+        dialog = self.dialog
+        if dialog is None or obj is not dialog:
             return super().eventFilter(obj, event)
         event_type = event.type()
         if event_type == QEvent.MouseMove:
@@ -87,9 +93,9 @@ class _ResizeFilter(QObject):
                 return True
             cursor = self._cursor_for(self._hit_edges(event.position().toPoint()))
             if cursor is None:
-                self.dialog.unsetCursor()
+                dialog.unsetCursor()
             else:
-                self.dialog.setCursor(cursor)
+                dialog.setCursor(cursor)
             return False
         if event_type == QEvent.MouseButtonPress:
             if event.button() != Qt.LeftButton:
@@ -98,7 +104,7 @@ class _ResizeFilter(QObject):
             if not any(edges):
                 return False
             self._edges = edges
-            self._start_geometry = self.dialog.geometry()
+            self._start_geometry = dialog.geometry()
             self._start_pos = event.globalPosition().toPoint()
             return True
         if event_type == QEvent.MouseButtonRelease:
@@ -107,22 +113,23 @@ class _ResizeFilter(QObject):
             self._edges = None
             self._start_geometry = None
             self._start_pos = None
-            self.dialog.unsetCursor()
+            dialog.unsetCursor()
             return True
         if event_type == QEvent.Leave:
             if self._edges is None:
-                self.dialog.unsetCursor()
+                dialog.unsetCursor()
             return False
         return super().eventFilter(obj, event)
 
     def _resize_to(self, global_pos) -> None:
-        if self._start_geometry is None or self._start_pos is None:
+        dialog = self.dialog
+        if dialog is None or self._start_geometry is None or self._start_pos is None:
             return
         geometry = self._start_geometry
         delta = global_pos - self._start_pos
         left, right, top, bottom = self._edges
-        min_width = max(self.dialog.minimumWidth(), 1)
-        min_height = max(self.dialog.minimumHeight(), 1)
+        min_width = max(dialog.minimumWidth(), 1)
+        min_height = max(dialog.minimumHeight(), 1)
         if left:
             geometry.setLeft(min(geometry.left() + delta.x(),
                                  geometry.right() - min_width + 1))
@@ -135,7 +142,7 @@ class _ResizeFilter(QObject):
         elif bottom:
             geometry.setBottom(max(geometry.bottom() + delta.y(),
                                    geometry.top() + min_height - 1))
-        self.dialog.setGeometry(geometry)
+        dialog.setGeometry(geometry)
 
 
 def make_frameless(dialog: QDialog) -> None:

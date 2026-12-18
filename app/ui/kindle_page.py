@@ -2526,6 +2526,7 @@ class KindlePage(QWidget):
         dialog = BookNotesDialog(
             self.db, local_book_id=int(book['id']),
             title=str(book['title'] or ''), parent=self,
+            record_id=int(book['record_id'] or 0) if 'record_id' in book.keys() else 0,
         )
         try:
             dialog.exec()

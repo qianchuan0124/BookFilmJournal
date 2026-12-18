@@ -10,6 +10,8 @@ from qfluentwidgets import (
     isDarkTheme,
 )
 
+from app.ui.formatting import format_note_time
+
 
 def highlight_html(text: str, query: str, dark: bool) -> str:
     plain = str(text or '')
@@ -141,7 +143,7 @@ def make_note_card(item: dict, query: str, parent,
     meta = CaptionLabel(
         ' · '.join(part for part in (
             str(item.get('source') or ''), str(item.get('kind') or ''),
-            str(item.get('date') or ''),
+            format_note_time(str(item.get('date') or '')),
         ) if part),
         card,
     )

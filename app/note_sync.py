@@ -44,8 +44,9 @@ def _book_entries(db: Database) -> list[dict]:
     # 书签/阅读位置没有可读内容，界面也不展示；不导出可让 notes 条数与
     # 设置页「笔记 N 条」保持一致，并减少同步文件体积。
     for row in db.list_book_annotations(limit=1000000, only_text=True):
+        source = 'local' if str(row['source'] or '') == 'local' else 'apple_books'
         entries.append({
-            'source': 'apple_books',
+            'source': source,
             'source_id': str(row['source_id'] or ''),
             'asset_id': str(row['asset_id'] or ''),
             'title': str(row['title'] or ''),
@@ -84,12 +85,23 @@ def _kindle_entries(db: Database) -> list[dict]:
     return entries
 
 
+def _deleted_local_entries(db: Database) -> list[dict]:
+    return [{
+        'source': 'local',
+        'source_id': str(row['source_id'] or ''),
+        'deleted_at': str(row['deleted_at'] or ''),
+        'title': str(row['title'] or ''),
+        'asset_id': str(row['asset_id'] or ''),
+    } for row in db.local_annotation_tombstones() if str(row['source_id'] or '')]
+
+
 def collect_payload(db: Database) -> dict:
     return {
         'version': NOTES_VERSION,
         'exported_at': _now_text(),
         'device': cloud_sync.device_profile(),
         'notes': _book_entries(db) + _kindle_entries(db),
+        'deleted_notes': _deleted_local_entries(db),
     }
 
 
@@ -134,7 +146,8 @@ def _exact_key(entry: dict) -> str:
 
 
 def merge_into_db(db: Database, notes: list[dict],
-                  keep_existing: bool = False) -> dict:
+                  keep_existing: bool = False,
+                  deleted_notes: list[dict] = None) -> dict:
     """合并笔记。同一 source_id 更新；不同 ID 但内容完全相同才去重。
 
     keep_existing=True 用于本机自己的 notes 文件：本机数据库才是最新版本，
@@ -143,21 +156,39 @@ def merge_into_db(db: Database, notes: list[dict],
     added = 0
     updated = 0
     skipped = 0
-    apple = []
+    for raw in deleted_notes or []:
+        if not isinstance(raw, dict):
+            continue
+        if str(raw.get('source') or '') != 'local':
+            continue
+        db.apply_local_annotation_tombstone(
+            str(raw.get('source_id') or ''),
+            str(raw.get('deleted_at') or ''),
+            str(raw.get('title') or ''),
+            str(raw.get('asset_id') or ''),
+        )
+    book_entries = []
     for raw in notes:
         if not isinstance(raw, dict):
             continue
         source = str(raw.get('source') or '')
-        if source != 'apple_books':
+        if source not in ('apple_books', 'local'):
             continue
         source_id = str(raw.get('source_id') or '')
         if not source_id:
             continue
-        apple.append({
-            'source': 'apple_books',
+        # 兼容旧版导出的本地笔记（曾被标成 apple_books）：source_id 前缀为 local-
+        if source == 'apple_books' and source_id.startswith('local-'):
+            source = 'local'
+        entry_asset = str(raw.get('asset_id') or '')
+        entry_title = str(raw.get('title') or '')
+        if source == 'local' and entry_title:
+            entry_asset = f'local:title:{entry_title.strip()}'
+        book_entries.append({
+            'source': source,
             'source_id': source_id,
-            'asset_id': str(raw.get('asset_id') or ''),
-            'title': str(raw.get('title') or ''),
+            'asset_id': entry_asset,
+            'title': entry_title,
             'authors': str(raw.get('authors') or ''),
             'kind': str(raw.get('kind') or ''),
             'selected_text': str(raw.get('selected_text') or ''),
@@ -167,7 +198,7 @@ def merge_into_db(db: Database, notes: list[dict],
             'modified_at': str(raw.get('modified_at') or ''),
             'fingerprint': str(raw.get('fingerprint') or ''),
         })
-    bind_records(db, apple)
+    bind_records(db, book_entries)
 
     tombstones = db.book_annotation_tombstones()
     existing = {
@@ -187,7 +218,7 @@ def merge_into_db(db: Database, notes: list[dict],
         })
         for row in existing.values()
     }
-    for entry in apple:
+    for entry in book_entries:
         key = (entry['source'], entry['source_id'])
         if key in tombstones:
             skipped += 1
@@ -208,14 +239,14 @@ def merge_into_db(db: Database, notes: list[dict],
                     skipped += 1
                     continue
                 db.add_book_annotation_conflict(
-                    int(old['id']), 'apple_books', entry['source_id'],
+                    int(old['id']), entry['source'], entry['source_id'],
                     entry['asset_id'], entry['title'], old_text, old_note,
                     entry['selected_text'], entry['note'],
                 )
                 # 存在内容冲突时保留本机内容，等待用户在冲突弹窗中决定。
                 skipped += 1
                 continue
-            db.import_book_annotations([entry], source='apple_books')
+            db.import_book_annotations([entry], source=entry['source'])
             # 同一批 notes 里可能有多台设备写同一个 source_id；更新后再用新值
             # 参与后续冲突判断，避免第二次仍和旧文本比较。
             exact.discard(_exact_key({
@@ -241,7 +272,7 @@ def merge_into_db(db: Database, notes: list[dict],
         if exact_key in exact:
             skipped += 1
             continue
-        db.import_book_annotations([entry], source='apple_books')
+        db.import_book_annotations([entry], source=entry['source'])
         exact.add(exact_key)
         added += 1
 
@@ -289,15 +320,25 @@ def export_local_notes(db: Database, folder: Path | None = None) -> dict:
             old_notes = [item for item in old_notes if isinstance(item, dict)]
             # 只在数据库一条笔记都没有时（重装/换库）才从文件补回：
             # 数据库仍有笔记时说明这是正常使用，不能把本机删掉的笔记再导回来。
+            old_deleted = previous.get('deleted_notes')
+            if not isinstance(old_deleted, list):
+                old_deleted = []
             if (
                 old_notes
                 and not db.list_book_annotations(limit=1, only_text=True)
                 and not db.count_readable_kindle_clippings()
             ):
-                merge_into_db(db, old_notes, keep_existing=True)
+                merge_into_db(
+                    db, old_notes, keep_existing=True,
+                    deleted_notes=[i for i in old_deleted if isinstance(i, dict)])
+
     payload = collect_payload(db)
     changed = True
-    if isinstance(previous, dict) and previous.get('notes') == payload['notes']:
+    if (
+        isinstance(previous, dict)
+        and previous.get('notes') == payload['notes']
+        and previous.get('deleted_notes') == payload['deleted_notes']
+    ):
         changed = False
     if changed:
         _write_payload(path, payload)
@@ -316,12 +357,18 @@ def sync_notes(db: Database, folder: Path | None = None) -> dict:
     own_tag = str(cloud_sync.device_profile().get('tag') or '')
     own_notes: list = []
     other_notes: list = []
+    own_deleted: list = []
+    other_deleted: list = []
     for payload in payloads:
         device = payload.get('device')
         tag = str(device.get('tag') or '') if isinstance(device, dict) else ''
-        target = own_notes if own_tag and tag == own_tag else other_notes
-        target.extend(
+        is_own = bool(own_tag and tag == own_tag)
+        (own_notes if is_own else other_notes).extend(
             item for item in (payload.get('notes') or [])
+            if isinstance(item, dict)
+        )
+        (own_deleted if is_own else other_deleted).extend(
+            item for item in (payload.get('deleted_notes') or [])
             if isinstance(item, dict)
         )
     merged = {'added': 0, 'updated': 0, 'skipped': 0, 'total': 0}
@@ -333,11 +380,13 @@ def sync_notes(db: Database, folder: Path | None = None) -> dict:
         and not db.list_book_annotations(limit=1, only_text=True)
         and not db.count_readable_kindle_clippings()
     ):
-        result = merge_into_db(db, own_notes, keep_existing=True)
+        result = merge_into_db(
+            db, own_notes, keep_existing=True, deleted_notes=own_deleted)
         for key in merged:
             merged[key] += int(result.get(key, 0))
-    if other_notes:
-        result = merge_into_db(db, other_notes)
+    if other_notes or other_deleted:
+        result = merge_into_db(
+            db, other_notes, deleted_notes=other_deleted)
         for key in merged:
             merged[key] += int(result.get(key, 0))
     local = collect_payload(db)
@@ -347,7 +396,11 @@ def sync_notes(db: Database, folder: Path | None = None) -> dict:
         previous = json.loads(out_path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         previous = None
-    if not (isinstance(previous, dict) and previous.get('notes') == local['notes']):
+    if not (
+        isinstance(previous, dict)
+        and previous.get('notes') == local['notes']
+        and previous.get('deleted_notes') == local['deleted_notes']
+    ):
         _write_payload(out_path, local)
     return {
         'folder': str(notes_folder),

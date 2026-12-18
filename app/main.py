@@ -1,5 +1,6 @@
 import ctypes
 import faulthandler
+import gc
 import os
 import sys
 import traceback
@@ -26,7 +27,7 @@ def _relax_webengine_sandbox_when_elevated() -> None:
 # 必须在导入 QtWebEngine（登录弹窗依赖它）之前设置。
 _relax_webengine_sandbox_when_elevated()
 
-from PySide6.QtCore import QLocale, Qt
+from PySide6.QtCore import QLocale, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QLabel
 from qfluentwidgets import Theme, setTheme, setThemeColor
 from qfluentwidgets.components.date_time.calendar_view import DayScrollView, MonthScrollView
@@ -96,6 +97,28 @@ def main() -> None:
     setThemeColor('#e5b45f')
     window = MainWindow(db)
     window.show()
+    _install_safe_gc(app)
     # 退出时让后台连通性检测线程收尾，避免 QThread 在运行中被销毁。
     app.aboutToQuit.connect(connectivity_service().shutdown)
     sys.exit(app.exec())
+
+
+def _install_safe_gc(app: QApplication) -> None:
+    """避免 Python 循环 GC 在 Qt 事件过滤器回调中回收 QDialog 导致 Shiboken 段错误。
+
+    PySide6 的 QObject 包装器若处在引用环中，自动 GC 可能在事件分发/事件过滤器
+    执行期间析构 C++ 对话框；这里关闭自动循环 GC，改为没有模态/弹出窗口时在
+    事件循环定时器中安全回收。
+    """
+    gc.disable()
+    timer = QTimer(app)
+    timer.setInterval(15000)
+
+    def _collect() -> None:
+        if (QApplication.activeModalWidget() is None
+                and QApplication.activePopupWidget() is None):
+            gc.collect()
+
+    timer.timeout.connect(_collect)
+    timer.start()
+    app._safe_gc_timer = timer

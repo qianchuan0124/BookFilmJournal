@@ -17,19 +17,24 @@ from app.db import Database
 from app.ui.frameless import (
     DragHeader, close_button as make_close_button, header_style, make_frameless,
 )
-from app.ui.formatting import display_title, export_markdown_name
+from app.ui.formatting import display_title, export_markdown_name, format_note_time
 from app.ui.note_card import make_note_card
-from app.ui.note_edit_dialog import NoteEditDialog
+from app.ui.note_edit_dialog import LocalNoteEditDialog, NoteEditDialog
 from app.ui.styles import apply_dialog_theme, search_edit_style
 
 
 class BookNotesDialog(QDialog):
     def __init__(self, db: Database, local_book_id: int = 0, title: str = '',
-                 parent=None, asset_id: str = ''):
+                 parent=None, asset_id: str = '', record_id: int = 0):
         super().__init__(parent)
         make_frameless(self)
         self.db = db
+        self.record_id = int(record_id or 0)
         self.local_book_id = int(local_book_id or 0)
+        if not self.local_book_id and self.record_id:
+            local_book = db.get_local_book_by_record_id(self.record_id)
+            if local_book is not None:
+                self.local_book_id = int(local_book['id'])
         self.title = str(title or '')
         self.asset_id = str(asset_id or '')
         self.items = load_book_notes(db, self.local_book_id, self.title, self.asset_id)
@@ -68,7 +73,7 @@ class BookNotesDialog(QDialog):
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         self.scroll.setStyleSheet(
             'QScrollArea{background:transparent;border:none;}'
             'QScrollArea > QWidget > QWidget{background:transparent;}'
@@ -116,6 +121,10 @@ class BookNotesDialog(QDialog):
         layout.addWidget(self.empty_state, 1)
 
         bottom = QHBoxLayout()
+        self.add_button = PushButton(FluentIcon.ADD, '添加笔记', self)
+        self.add_button.setToolTip('手动添加一条本地笔记')
+        self.add_button.clicked.connect(self._add_note)
+        bottom.addWidget(self.add_button)
         self.export_button = PushButton(FluentIcon.SAVE, '导出 Markdown', self)
         self.export_button.clicked.connect(self._export)
         bottom.addWidget(self.export_button)
@@ -125,7 +134,18 @@ class BookNotesDialog(QDialog):
         bottom.addWidget(close_button)
         layout.addLayout(bottom)
         apply_dialog_theme(self)
+        # 固定预留滚动条宽度（820 - 40 - 10 = 770），避免首帧出现后滚动条弹出把卡片从 780 挤到 770 引起闪动。
+        layout.activate()
+        target_w = max(770, self.scroll.viewport().width())
+        self.scroll.viewport().resize(target_w, 516)
+        self.holder.resize(target_w, 516)
         self.refresh()
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().showEvent(event)
+        if self.layout() is not None:
+            self.layout().activate()
+        self.notes_layout.activate()
 
     def refresh(self, *_args) -> None:
         query = self.search_edit.text().strip().lower()
@@ -144,31 +164,60 @@ class BookNotesDialog(QDialog):
         else:
             self.empty_title.setText('还没有笔记')
             self.empty_hint.setText(
-                '在本地书库的「更多」里导入 Apple Books 笔记，'
-                '或在 Kindle 中导入 My Clippings。'
+                '点击下方「添加笔记」手动记录，或在本地书库的「更多」里'
+                '导入 Apple Books / Kindle 笔记。'
             )
+        self.add_button.setEnabled(self._can_add_note())
         self.export_button.setEnabled(bool(self.visible_items))
-        while self.notes_layout.count() > 1:
-            item = self.notes_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-        for item in self.visible_items:
-            self.notes_layout.insertWidget(
-                self.notes_layout.count() - 1, make_note_card(
-                    item, query, self.holder, self._search_from_note,
-                    self._edit_note, self._delete_note,
-                ),
-            )
+        self.holder.setUpdatesEnabled(False)
+        try:
+            while self.notes_layout.count() > 1:
+                item = self.notes_layout.takeAt(0)
+                widget = item.widget()
+                if widget is not None:
+                    widget.deleteLater()
+            for item in self.visible_items:
+                self.notes_layout.insertWidget(
+                    self.notes_layout.count() - 1, make_note_card(
+                        item, query, self.holder, self._search_from_note,
+                        self._edit_note, self._delete_note,
+                    ),
+                )
+        finally:
+            self.holder.setUpdatesEnabled(True)
+
+    def _can_add_note(self) -> bool:
+        return bool(self.title.strip() or self.local_book_id or self.asset_id or self.record_id)
 
     def _reload(self) -> None:
         self.items = load_book_notes(self.db, self.local_book_id, self.title, self.asset_id)
         self.refresh()
 
+    def _add_note(self) -> None:
+        if not self._can_add_note():
+            return
+        dialog = LocalNoteEditDialog(
+            self.db, parent=self, title=self.title,
+            local_book_id=self.local_book_id, asset_id=self.asset_id,
+            record_id=self.record_id,
+        )
+        try:
+            if dialog.exec():
+                self._reload()
+                InfoBar.success(
+                    '已添加', '本地笔记已保存。', parent=self,
+                    position=InfoBarPosition.TOP_RIGHT, duration=2500,
+                )
+        finally:
+            dialog.deleteLater()
+
     def _edit_note(self, item: dict) -> None:
         if not item.get('id'):
             return
-        dialog = NoteEditDialog(self.db, item, self)
+        if item.get('source_key') == 'local':
+            dialog = LocalNoteEditDialog(self.db, item=item, parent=self)
+        else:
+            dialog = NoteEditDialog(self.db, item, self)
         try:
             if dialog.exec():
                 self._reload()
@@ -185,7 +234,7 @@ class BookNotesDialog(QDialog):
         box.cancelButton.setText('取消')
         if not box.exec():
             return
-        if item.get('source_key') == 'apple':
+        if item.get('source_key') in ('apple', 'local'):
             self.db.delete_book_annotation(int(item['id']))
         else:
             self.db.delete_kindle_clipping(int(item['id']))
@@ -223,7 +272,7 @@ class BookNotesDialog(QDialog):
                 lines.extend([f'**笔记：** {note}', ''])
             meta = ' · '.join(part for part in (
                 str(item.get('source') or ''), str(item.get('kind') or ''),
-                str(item.get('date') or ''),
+                format_note_time(str(item.get('date') or '')),
             ) if part)
             if meta:
                 lines.extend([f'*{meta}*', ''])

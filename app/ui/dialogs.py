@@ -888,6 +888,7 @@ class RecordDetailDialog(MessageBoxBase):
 
 
     def _sync_notes_button(self, note_count: int) -> None:
+        self._note_count = int(note_count or 0)
         self.notes_button.setText('笔记')
         if note_count > 0:
             self.notes_button.setIcon(FluentIcon.DICTIONARY)
@@ -918,6 +919,7 @@ class RecordDetailDialog(MessageBoxBase):
         dialog = BookNotesDialog(
             self.db, local_book_id=local_book_id,
             title=str(self.record['title'] or ''), parent=self,
+            record_id=int(self.record['id']),
         )
         try:
             dialog.exec()
@@ -926,7 +928,11 @@ class RecordDetailDialog(MessageBoxBase):
         note_count = count_book_notes(
             self.db, local_book_id, str(self.record['title'] or ''),
         )
+        old_count = int(getattr(self, '_note_count', 0))
         self._sync_notes_button(note_count)
+        if note_count != old_count:
+            # 通知主界面刷新卡片上的「X 条笔记」
+            self.changed.emit(int(self.record['id']))
 
     def _change_cover(self) -> None:
         dialog = CoverChangeDialog(self.db, self.record, self)
@@ -958,7 +964,10 @@ def open_record_detail(db: Database, record, parent=None) -> bool:
     dialog = RecordDetailDialog(db, record, parent)
     changed: list[int] = []
     dialog.changed.connect(changed.append)
-    dialog.exec()
+    try:
+        dialog.exec()
+    finally:
+        dialog.deleteLater()
     return bool(changed)
 
 
@@ -1510,10 +1519,29 @@ class Top250Dialog(MessageBoxBase):
         self._sync_status_combo_labels()
         self._populate()
 
-    @staticmethod
-    def _norm_title(title: str) -> str:
+    @classmethod
+    def _title_keys(cls, title: str) -> list[str]:
+        """同书不同版本/合集的标题归一化键：全名、去掉版次括注、去掉「全集」等后缀、冒号前主标题。"""
         text = display_title(title or '')
-        return re.sub(r'\s+', '', text).lower()
+        keys: list[str] = []
+
+        def add(value: str) -> None:
+            key = re.sub(r'\s+', '', value or '').lower()
+            if key and key not in keys:
+                keys.append(key)
+
+        add(text)
+        no_brackets = re.sub(
+            r'[（(【\[]\s*(?:全[一二三四五六七八九十\d]+[册部卷]|上下册|上中下册?'
+            r'|全集|套装|合集|精装|平装|典藏|插图|修订|纪念|完整|增订)[^）)】\]]*[）)】\]]',
+            '', text)
+        add(no_brackets)
+        no_suffix = re.sub(
+            r'\s*(?:全集|套装|合集|全[一二三四五六七八九十\d]+[册部卷]|上下册|上中下册?)\s*$',
+            '', no_brackets)
+        add(no_suffix)
+        add(re.split(r'[:：]', no_suffix, maxsplit=1)[0])
+        return keys
 
     def _lookup_subject_title(self, db: Database, media_type: str, subject_id: str) -> str:
         if db is None or not subject_id:
@@ -1551,21 +1579,28 @@ class Top250Dialog(MessageBoxBase):
         title_ids: dict[str, str] = {}
         for row in rows:
             subject_id = str(row[0])
-            title = self._norm_title(str(row[1] or ''))
+            title = str(row[1] or '')
             status = str(row[2])
             if result.get(subject_id) != 'done':
                 result[subject_id] = status
-            if title and titles.get(title) != 'done':
-                titles[title] = status
-                title_ids[title] = subject_id
+            for key in self._title_keys(title):
+                if titles.get(key) != 'done':
+                    titles[key] = status
+                    title_ids[key] = subject_id
         self._status_by_title = titles
         self._subject_id_by_title = title_ids
         return result
 
     def _status_for(self, subject_id: str, title: str) -> str:
         by_id = self._status.get(subject_id, '') if subject_id else ''
-        key = self._norm_title(title)
-        by_title = self._status_by_title.get(key, '') if key else ''
+        by_title = ''
+        for key in self._title_keys(title):
+            status = self._status_by_title.get(key, '')
+            if status == 'done':
+                by_title = 'done'
+                break
+            if status and not by_title:
+                by_title = status
         if by_id == 'done' or by_title == 'done':
             return 'done'
         return by_id or by_title
@@ -1642,8 +1677,8 @@ class Top250Dialog(MessageBoxBase):
             highlighted = bool(
                 subject_id_in_list and subject_id == self._subject_id
                 or (not subject_id_in_list and self._subject_title
-                    and self._norm_title(entry.get('title') or '')
-                    == self._norm_title(self._subject_title)))
+                    and set(self._title_keys(entry.get('title') or ''))
+                    & set(self._title_keys(self._subject_title))))
             name_item = QTableWidgetItem('')
             name_item.setData(Qt.UserRole, entry['title'])
             name_item.setData(Qt.UserRole + 1, status)
@@ -1714,10 +1749,13 @@ class Top250Dialog(MessageBoxBase):
         if self.db is not None:
             record = self.db.find_record_any(self.media_type, subject_id) if subject_id else None
             if record is None and name_item is not None:
-                title_key = self._norm_title(str(name_item.data(Qt.UserRole) or ''))
-                fallback_id = self._subject_id_by_title.get(title_key, '')
-                if fallback_id:
-                    record = self.db.find_record_any(self.media_type, fallback_id)
+                entry_title = str(name_item.data(Qt.UserRole) or '')
+                for title_key in self._title_keys(entry_title):
+                    fallback_id = self._subject_id_by_title.get(title_key, '')
+                    if fallback_id:
+                        record = self.db.find_record_any(self.media_type, fallback_id)
+                        if record is not None:
+                            break
             if record is not None:
                 if open_record_detail(self.db, record, self.window()):
                     self._record_changed = True
@@ -1753,8 +1791,12 @@ class Top250Dialog(MessageBoxBase):
 def open_top250(parent=None, media_type: str = 'movie', subject_id: str = '',
                 db: Database = None) -> None:
     dialog = Top250Dialog(parent, media_type, subject_id, db=db)
-    dialog.exec()
-    if dialog._record_changed and parent is not None:
+    try:
+        dialog.exec()
+        record_changed = bool(dialog._record_changed)
+    finally:
+        dialog.deleteLater()
+    if record_changed and parent is not None:
         win = parent.window()
         if hasattr(win, 'mark_pages_dirty'):
             win.mark_pages_dirty(
@@ -1767,7 +1809,11 @@ def open_top250(parent=None, media_type: str = 'movie', subject_id: str = '',
 
 def open_item_detail(db: Database, item, parent=None, source_text: str = '') -> None:
     """豆列 / 计划条目：没有本地记录时展示条目详情，而不是直接跳豆瓣。"""
-    ItemDetailDialog(db, item, parent, source_text).exec()
+    dialog = ItemDetailDialog(db, item, parent, source_text)
+    try:
+        dialog.exec()
+    finally:
+        dialog.deleteLater()
 
 
 class SyncDialog(MessageBoxBase):

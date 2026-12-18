@@ -8,13 +8,20 @@ from pathlib import Path
 from app import top250
 from app.cloud_sync import _capture_intro_rating, _restore_intro_rating
 from app.db import Database
-from app.ui.formatting import display_title, item_summary
+from app.ui.formatting import display_title, format_note_time, item_summary
 from app.reports import (
     ReportItem, _display_text, _render_featured, _render_highlights, _render_quotes,
 )
 
 
 class FormattingTests(unittest.TestCase):
+    def test_note_time_normalized(self) -> None:
+        self.assertEqual(
+            format_note_time('2026-12-18T15:20:05+08:00'), '2026-12-18 15:20')
+        self.assertEqual(format_note_time('2022-03-27 15:09:00'), '2022-03-27 15:09')
+        self.assertEqual(format_note_time(''), '')
+        self.assertEqual(format_note_time('未知时间'), '未知时间')
+
     def test_display_title_keeps_chinese_only(self) -> None:
         self.assertEqual(display_title('美国队长2 / Captain America 2'), '美国队长2')
         self.assertEqual(display_title('  汉阙  '), '汉阙')
@@ -159,6 +166,240 @@ class SummaryAndOrderTests(unittest.TestCase):
         self.assertGreaterEqual(updated, 1)
         d_items = self.db.doulist_items(doulist_id)
         self.assertEqual(item_summary(d_items[0]), '来自计划表的265字完整简介')
+
+
+class LocalNoteTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self._tmp.name) / 'test.db')
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_add_edit_delete_local_note(self):
+        from app.book_notes import count_book_notes, count_notes_by_title, load_book_notes
+        note_id = self.db.add_local_book_annotation(
+            '我与地坛', text='园子荒芜但并不衰败', note='读书笔记')
+        self.assertGreater(note_id, 0)
+        # 空内容不创建
+        self.assertEqual(self.db.add_local_book_annotation('我与地坛', '', ' '), 0)
+        items = load_book_notes(self.db, title='我与地坛')
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]['source_key'], 'local')
+        self.assertEqual(items[0]['source'], '本地')
+        self.assertEqual(items[0]['text'], '园子荒芜但并不衰败')
+        self.assertEqual(items[0]['note'], '读书笔记')
+        self.assertEqual(count_book_notes(self.db, title='我与地坛'), 1)
+        self.assertEqual(count_notes_by_title(self.db, ['我与地坛'])['我与地坛'], 1)
+
+        # 编辑与软删除
+        self.db.update_book_annotation(note_id, '新的摘录', '新的笔记')
+        items = load_book_notes(self.db, title='我与地坛')
+        self.assertEqual((items[0]['text'], items[0]['note']), ('新的摘录', '新的笔记'))
+        self.db.delete_book_annotation(note_id)
+        self.assertEqual(load_book_notes(self.db, title='我与地坛'), [])
+        self.assertEqual(count_book_notes(self.db, title='我与地坛'), 0)
+
+    def test_local_note_merged_through_cloud_notes_payload(self):
+        from app.book_notes import load_book_notes
+        from app.note_sync import collect_payload, merge_into_db
+        note_id = self.db.add_local_book_annotation(
+            '我与地坛', text='园子荒芜但并不衰败', note='读书笔记')
+        payload = collect_payload(self.db)
+        local_entries = [e for e in payload['notes'] if e.get('source') == 'local']
+        self.assertEqual(len(local_entries), 1)
+        self.assertEqual(local_entries[0]['source_id'].startswith('local-'), True)
+
+        other = Database(Path(self._tmp.name) / 'other.db')
+        merge_into_db(other, payload['notes'])
+        items = load_book_notes(other, title='我与地坛')
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]['source_key'], 'local')
+        self.assertEqual(items[0]['text'], '园子荒芜但并不衰败')
+        # 重复合并不产生副本
+        merge_into_db(other, payload['notes'])
+        self.assertEqual(len(load_book_notes(other, title='我与地坛')), 1)
+
+        # 本机编辑后再次合并：同一 source_id 内容不同按既有协议生成冲突，不重复建条
+        self.db.update_book_annotation(note_id, '新的摘录', '新的笔记')
+        merge_into_db(other, collect_payload(self.db)['notes'])
+        self.assertEqual(other.count_book_annotation_conflicts(), 1)
+        items = load_book_notes(other, title='我与地坛')
+        self.assertEqual(len(items), 1)
+        conflicts = other.list_book_annotation_conflicts()
+        other.resolve_book_annotation_conflict(int(conflicts[0]['id']), keep_local=False)
+        items = load_book_notes(other, title='我与地坛')
+        self.assertEqual((items[0]['text'], items[0]['note']), ('新的摘录', '新的笔记'))
+
+    def test_local_note_asset_grouping_and_deletion_sync(self):
+        from app.book_notes import load_book_notes
+        from app.note_sync import collect_payload, merge_into_db
+        note_id = self.db.add_local_book_annotation(
+            '我与地坛', text='摘录', note='笔记', record_id=5)
+        payload = collect_payload(self.db)
+        local = [e for e in payload['notes'] if e.get('source') == 'local'][0]
+        # 不再使用本机自增 id，按书名统一归组
+        self.assertEqual(local['asset_id'], 'local:title:我与地坛')
+
+        other = Database(Path(self._tmp.name) / 'group.db')
+        other.add_local_book_annotation('我与地坛', text='其他设备', record_id=9)
+        merge_into_db(other, payload['notes'], deleted_notes=payload.get('deleted_notes'))
+        assets = other.list_annotation_assets()
+        self.assertEqual([a['asset_id'] for a in assets], ['local:title:我与地坛'])
+        self.assertEqual(int(assets[0]['note_count']), 2)
+        self.assertEqual(
+            sorted(i['text'] for i in load_book_notes(other, title='我与地坛')),
+            ['其他设备', '摘录'])
+
+        # 删除本地笔记 -> deleted_notes 传播到另一设备
+        self.db.delete_book_annotation(note_id)
+        payload2 = collect_payload(self.db)
+        self.assertEqual(len(payload2['deleted_notes']), 1)
+        self.assertEqual(payload2['deleted_notes'][0]['source_id'], local['source_id'])
+        merge_into_db(other, payload2['notes'], deleted_notes=payload2['deleted_notes'])
+        self.assertEqual(
+            [i['text'] for i in load_book_notes(other, title='我与地坛')],
+            ['其他设备'])
+        # 旧 notes 文件里的条目不会复活已删除的笔记
+        merge_into_db(other, payload['notes'])
+        self.assertEqual(
+            [i['text'] for i in load_book_notes(other, title='我与地坛')],
+            ['其他设备'])
+
+    def test_legacy_local_note_payload_label_remapped(self):
+        from app.book_notes import load_book_notes
+        from app.note_sync import merge_into_db
+        other = Database(Path(self._tmp.name) / 'legacy.db')
+        merge_into_db(other, [{
+            'source': 'apple_books', 'source_id': 'local-legacy1',
+            'asset_id': 'local:title:我与地坛', 'title': '我与地坛',
+            'kind': '', 'selected_text': '旧格式', 'note': '',
+            'created_at': '2026-12-16 10:00:00', 'modified_at': '2026-12-16 10:00:00',
+        }])
+        items = load_book_notes(other, title='我与地坛')
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]['source_key'], 'local')
+        self.assertEqual(items[0]['text'], '旧格式')
+
+
+class BookNotesTitleMatchTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self._tmp.name) / 'notes.db')
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_subtitle_volumes_are_not_merged(self):
+        from app.book_notes import count_book_notes, count_notes_by_title, load_book_notes
+        macro = '经济学原理（第7版）：宏观经济学分册'
+        micro = '经济学原理（第7版）：微观经济学分册'
+        self.db.add_local_book_annotation(macro, text='宏观摘录', note='宏观笔记')
+        self.db.add_local_book_annotation(micro, text='微观摘录', note='微观笔记')
+        macro_items = load_book_notes(self.db, title=macro)
+        micro_items = load_book_notes(self.db, title=micro)
+        self.assertEqual([i['text'] for i in macro_items], ['宏观摘录'])
+        self.assertEqual([i['text'] for i in micro_items], ['微观摘录'])
+        counts = count_notes_by_title(self.db, [macro, micro])
+        self.assertEqual(counts[macro], 1)
+        self.assertEqual(counts[micro], 1)
+        self.assertEqual(count_book_notes(self.db, title=macro), 1)
+        self.assertEqual(count_book_notes(self.db, title=micro), 1)
+
+    def test_prefix_and_edition_variants_still_match(self):
+        from app.book_notes import _same_book, load_book_notes
+        self.assertTrue(_same_book('叫魂', '叫魂：1768年中国妖术大恐慌'))
+        self.assertTrue(_same_book('三体全集', '三体：“地球往事”三部曲之一'))
+        self.assertTrue(_same_book('平凡的世界（全三部）', '平凡的世界（全三册）'))
+        self.assertFalse(_same_book('经济学原理（第7版）：宏观经济学分册',
+                                    '经济学原理（第7版）：微观经济学分册'))
+        self.assertFalse(_same_book('三体', '三体Ⅱ：黑暗森林'))
+        self.assertFalse(_same_book('明朝那些事儿（第1部）', '明朝那些事儿（第2部）'))
+        self.assertFalse(_same_book('经济学原理（宏观）', '经济学原理（微观）'))
+        self.assertFalse(_same_book('经济学原理（宏观版）', '经济学原理（微观版）'))
+        self.assertFalse(_same_book(
+            '经济学原理（宏观经济学分册）', '经济学原理（微观经济学分册）'))
+        self.assertTrue(_same_book(
+            '经济学原理（第7版）：宏观经济学分册',
+            '经济学原理（第8版）：宏观经济学分册'))
+        self.assertTrue(_same_book(
+            '证券分析：原书第6版(经典畅销版全两册)',
+            '证券分析：原书第6版(经典畅销版全两册)(投资者的圣经)'))
+        self.db.add_local_book_annotation(
+            '叫魂：1768年中国妖术大恐慌', text='叫魂摘录')
+        self.assertEqual(
+            [i['text'] for i in load_book_notes(self.db, title='叫魂')],
+            ['叫魂摘录'])
+
+
+class NoteSyncRestoreTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_export_restore_respects_local_note_tombstones(self):
+        from app import cloud_sync
+        from app.book_notes import load_book_notes
+        from app.note_sync import export_local_notes
+        tag = str(cloud_sync.device_profile().get('tag') or 'device')
+        folder = self.root / 'sync'
+        notes_dir = folder / 'notes'
+        notes_dir.mkdir(parents=True)
+        payload = {
+            'version': 1,
+            'device': {'tag': tag},
+            'notes': [
+                {
+                    'source': 'local', 'source_id': 'local-live',
+                    'asset_id': 'local:title:我与地坛', 'title': '我与地坛',
+                    'selected_text': '保留的笔记', 'note': '',
+                    'created_at': '2026-12-18 10:00:00',
+                    'modified_at': '2026-12-18 10:00:00',
+                },
+                {
+                    'source': 'local', 'source_id': 'local-dead',
+                    'asset_id': 'local:title:我与地坛', 'title': '我与地坛',
+                    'selected_text': '已删除的旧笔记', 'note': '',
+                    'created_at': '2026-12-18 09:00:00',
+                    'modified_at': '2026-12-18 09:00:00',
+                },
+            ],
+            'deleted_notes': [{
+                'source': 'local', 'source_id': 'local-dead',
+                'deleted_at': '2026-12-18 11:00:00',
+                'title': '我与地坛', 'asset_id': 'local:title:我与地坛',
+            }],
+        }
+        (notes_dir / f'book_notes_{tag}.json').write_text(
+            json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+        db = Database(self.root / 'restored.db')
+        export_local_notes(db, folder=folder)
+        texts = [item['text'] for item in load_book_notes(db, title='我与地坛')]
+        self.assertEqual(texts, ['保留的笔记'])
+        # 墓碑也被恢复，后续旧文件不会复活被删除的笔记
+        self.assertEqual(len(db.local_annotation_tombstones()), 1)
+
+
+class Top250TitleMatchTests(unittest.TestCase):
+    def test_title_keys_cover_edition_variants(self):
+        from app.ui.dialogs import Top250Dialog
+        same = [
+            ('三体全集', '三体：“地球往事”三部曲之一'),
+            ('平凡的世界（全三部）', '平凡的世界（全三册）'),
+            ('叫魂', '叫魂：1768年中国妖术大恐慌'),
+        ]
+        for left, right in same:
+            self.assertTrue(
+                set(Top250Dialog._title_keys(left)) & set(Top250Dialog._title_keys(right)),
+                f'{left} should match {right}')
+        differ = [('三体', '三体Ⅱ：黑暗森林'), ('沙丘（第一部）', '沙丘（第二部）')]
+        for left, right in differ:
+            self.assertFalse(
+                set(Top250Dialog._title_keys(left)) & set(Top250Dialog._title_keys(right)),
+                f'{left} should not match {right}')
 
 
 class ExportNameTests(unittest.TestCase):

@@ -21,7 +21,7 @@ from app.ui.frameless import (
     DragHeader, close_button as make_close_button, header_style, make_frameless,
 )
 from app.ui.note_card import make_note_card
-from app.ui.note_edit_dialog import NoteEditDialog
+from app.ui.note_edit_dialog import LocalNoteEditDialog, NoteEditDialog
 from app.ui.styles import apply_dialog_theme, search_edit_style
 
 
@@ -226,11 +226,12 @@ class AllBookNotesDialog(QDialog):
                 note = str(row['note'] or '').strip()
                 if not text and not note:
                     continue
+                is_local = str(row['source'] or '') == 'local'
                 items.append({
                     'id': int(row['id']),
-                    'source_key': 'apple',
-                    'source': 'Apple Books',
-                    'kind': kind_label(str(row['kind'] or '')),
+                    'source_key': 'local' if is_local else 'apple',
+                    'source': '本地' if is_local else 'Apple Books',
+                    'kind': '' if is_local else kind_label(str(row['kind'] or '')),
                     'text': text,
                     'note': note,
                     'date': str(row['created_at'] or ''),
@@ -354,7 +355,10 @@ class AllBookNotesDialog(QDialog):
     def _edit_note(self, item: dict) -> None:
         if not item.get('id'):
             return
-        dialog = NoteEditDialog(self.db, item, self)
+        if item.get('source_key') == 'local':
+            dialog = LocalNoteEditDialog(self.db, item=item, parent=self)
+        else:
+            dialog = NoteEditDialog(self.db, item, self)
         try:
             if dialog.exec():
                 self.refresh()
@@ -365,7 +369,7 @@ class AllBookNotesDialog(QDialog):
         if not item.get('id'):
             return
         box = MessageBox(
-            '删除笔记', '确定删除这条笔记吗？删除后不会写回 Apple Books。', self,
+            '删除笔记', '确定删除这条笔记吗？删除后不会写回原始阅读器。', self,
         )
         box.yesButton.setText('删除')
         box.cancelButton.setText('取消')

@@ -73,7 +73,7 @@ def _normalize_title(text: str) -> str:
     return ''.join(ch for ch in text if ch.isalnum())
 
 
-def title_variants(title: str) -> list[str]:
+def title_variants(title: str, include_prefix: bool = True) -> list[str]:
     raw = unicodedata.normalize('NFKC', str(title or '')).strip()
     raw = raw.strip('《》〈〉 ')
     variants: list[str] = []
@@ -86,7 +86,8 @@ def title_variants(title: str) -> list[str]:
     add(raw)
     add(raw.split(' / ')[0])
     add(BRACKET_RE.sub('', raw))
-    add(re.sub(r'[：:].+$', '', raw))
+    if include_prefix:
+        add(re.sub(r'[：:].+$', '', raw))
     add(re.sub(r'\s*[-—]\s*.+$', '', raw))
     add(re.sub(r'(第\s*[0-9一二三四五六七八九十]+\s*版|修订版|新版|增订版|精装版|套装|全集|全\s*\d+\s*册)$', '', raw))
     return variants

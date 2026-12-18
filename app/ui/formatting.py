@@ -22,6 +22,19 @@ def item_summary(item) -> str:
     return ''
 
 
+def format_note_time(value: str) -> str:
+    """笔记时间统一显示为 `YYYY-MM-DD HH:MM`，兼容 ISO 带时区与旧空格格式。"""
+    text = str(value or '').strip()
+    if not text:
+        return ''
+    match = re.match(
+        r'^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})', text)
+    if match:
+        year, month, day, hour, minute = match.groups()
+        return f'{year}-{month}-{day} {hour}:{minute}'
+    return text
+
+
 def export_markdown_name(title: str, fallback: str = '笔记', date: str = '') -> str:
     """笔记导出文件名：`书名 - 日期.md`（清洗文件名非法字符）。"""
     cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', ' ', display_title(title))

@@ -890,13 +890,20 @@ class RecordsPage(QWidget):
         if row is None:
             return
         from app.ui.book_notes_dialog import BookNotesDialog
-        BookNotesDialog(
+        dialog = BookNotesDialog(
             self.db,
             title=str(row['title'] or ''),
             parent=self.window(),
-        ).exec()
+            record_id=record_id,
+        )
+        old_count = self._card_note_count(row)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
         self._note_count_cache.pop(str(row['title'] or ''), None)
-        self.update_record(record_id)
+        if self._card_note_count(row) != old_count:
+            self.update_record(record_id)
 
     def open_record_detail(self, record_id: int) -> None:
         row = self.db.get_record(record_id)
@@ -905,7 +912,10 @@ class RecordsPage(QWidget):
         # 想看/想读的记录也先进详情页，需要改状态再从详情页点「编辑记录」。
         dialog = RecordDetailDialog(self.db, row, self.window())
         dialog.changed.connect(self._on_detail_changed)
-        dialog.exec()
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def _on_detail_changed(self, record_id: int) -> None:
         self.update_record(record_id)

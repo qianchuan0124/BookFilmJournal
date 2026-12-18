@@ -405,6 +405,10 @@ class Database:
             ):
                 if column not in columns:
                     conn.execute(f'ALTER TABLE records ADD COLUMN {column} {definition}')
+            conn.execute(
+                "UPDATE book_annotations SET asset_id='local:title:' || title"
+                " WHERE source='local' AND title<>'' AND asset_id<>'local:title:' || title"
+            )
             doulist_columns = [row[1] for row in conn.execute('PRAGMA table_info(doulists)')]
             if 'relation' not in doulist_columns:
                 conn.execute("ALTER TABLE doulists ADD COLUMN relation TEXT NOT NULL DEFAULT 'created'")
@@ -3249,6 +3253,79 @@ class Database:
                 ' WHERE id=?',
                 (now, now, int(annotation_id)),
             )
+
+    def add_local_book_annotation(self, title: str, text: str = '', note: str = '',
+                                  local_book_id: int = 0, asset_id: str = '',
+                                  record_id: int = 0, authors: str = '') -> int:
+        """新增一条本地手动笔记（存 book_annotations，source=local）。"""
+        selected = str(text or '').strip()
+        note_text = str(note or '').strip()
+        if not selected and not note_text:
+            return 0
+        now = _now()
+        book_title = str(title or '').strip()
+        # 跨设备统一按书名归组，不能依赖本机自增 id（record_id/local_book_id 各设备不同）
+        asset = f'local:title:{book_title}'
+        with self._connect() as conn:
+            cursor = conn.execute(
+                '''INSERT INTO book_annotations (
+                    source, source_id, asset_id, record_id, local_book_id,
+                    title, authors, kind, selected_text, note, location,
+                    created_at, modified_at, fingerprint, imported_at, deleted_at
+                ) VALUES ('local', ?, ?, ?, ?, ?, ?, '', ?, ?, '', ?, ?, '', ?, '')''',
+                (
+                    f'local-{uuid.uuid4().hex}', asset,
+                    int(record_id or 0), int(local_book_id or 0),
+                    book_title, str(authors or ''), selected, note_text,
+                    now, now, now,
+                ),
+            )
+            return int(cursor.lastrowid or 0)
+
+    def local_annotation_tombstones(self) -> list[sqlite3.Row]:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT source_id, deleted_at, title, asset_id FROM book_annotations"
+                " WHERE source='local' AND deleted_at<>'' ORDER BY deleted_at DESC"
+            ).fetchall()
+
+    def apply_local_annotation_tombstone(self, source_id: str,
+                                         deleted_at: str = '',
+                                         title: str = '', asset_id: str = '') -> bool:
+        """应用其他设备的本地笔记删除标记；本机有更晚编辑时保留本机。"""
+        source_id = str(source_id or '').strip()
+        if not source_id:
+            return False
+        stamp = str(deleted_at or '').strip() or _now()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, modified_at, deleted_at FROM book_annotations"
+                " WHERE source='local' AND source_id=?",
+                (source_id,),
+            ).fetchone()
+            if row is not None:
+                if str(row['deleted_at'] or ''):
+                    return False
+                modified = str(row['modified_at'] or '')
+                if modified and modified > stamp:
+                    return False
+                conn.execute(
+                    "UPDATE book_annotations SET deleted_at=?, modified_at=?"
+                    " WHERE id=?",
+                    (stamp, stamp, int(row['id'])),
+                )
+                return True
+            book_title = str(title or '').strip()
+            asset = str(asset_id or '').strip() or f'local:title:{book_title}'
+            conn.execute(
+                '''INSERT INTO book_annotations (
+                    source, source_id, asset_id, record_id, local_book_id,
+                    title, authors, kind, selected_text, note, location,
+                    created_at, modified_at, fingerprint, imported_at, deleted_at
+                ) VALUES ('local', ?, ?, 0, 0, ?, '', '', '', '', '', ?, ?, '', ?, ?)''',
+                (source_id, asset, book_title, stamp, stamp, stamp, stamp),
+            )
+            return True
 
     def add_book_annotation_conflict(self, annotation_id: int, source: str,
                                      source_id: str, asset_id: str, title: str,
